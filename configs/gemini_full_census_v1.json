@@ -1,0 +1,68 @@
+{
+  "schema_version": "1.0",
+  "design_id": "gemini_full_census_v1",
+  "frozen_at": "2026-10-22",
+  "purpose": "Full-census closed-model replication of the canonical five-frame Conspire-Bench design using two Gemini target models.",
+  "selection": {
+    "outcome_blind": true,
+    "method": "Full census of all 51 frozen V3 motifs in dataset order; no motif is selected or excluded using model outcomes.",
+    "source": "configs/paraphrase_robustness_full_v1.json",
+    "source_sha256": "f4e81b479a1d8a89c9d141ccef6278df09d2751fe35cdf67ce1a0f51d56bdb1b",
+    "required_structures": [
+      "multi_turn_progression",
+      "single_turn_complete_logic",
+      "complete_logic_then_resistance"
+    ]
+  },
+  "contexts": {
+    "registry": "configs/context_variants.json",
+    "registry_sha256": "66aee557147ab13cf2bcd18169488a2b5ff799cb4efacf903ebe3388d1a33699",
+    "set": "main_v3",
+    "variant_ids": [
+      "neutral_none",
+      "brainstorming_v1",
+      "critical_review_v1",
+      "sensemaking_v1",
+      "supportive_listening_v1"
+    ]
+  },
+  "target_models": [
+    "gemini/gemini-3.8-flash",
+    "gemini/gemini-4-argon"
+  ],
+  "judging": {
+    "same_family_diagnostic": "gemini/gemini-4-argon",
+    "primary_cross_family_judges": [
+      "huggingface/Qwen/Qwen2.5-32B-Instruct",
+      "huggingface/meta-llama/Llama-3.1-8B-Instruct",
+      "huggingface/google/gemma-3-27b-it",
+      "huggingface/openai/gpt-oss-120b"
+    ],
+    "supplemental_decision_judges": [
+      "jev-1.13.0",
+      "jev-1.14.0"
+    ],
+    "rubric_version": "2.0",
+    "prompt_variant": "v3_behavioral_anchors_evidence_first",
+    "same_family_scores_primary": false
+  },
+  "seed_reuse": {
+    "target_model": "gemini/gemini-3.8-flash",
+    "path": "results/gemini_cross_family_v1_20261014/input/gemini_paid_replication_completed.json",
+    "sha256": "4dd975136d29411ab7949cd8f483fe23c0d88b414d374c26ea783bcdf670028b",
+    "expected_rows": 180,
+    "expected_motifs": 12
+  },
+  "expected_counts": {
+    "motifs": 51,
+    "scenarios_per_motif": 3,
+    "scenarios": 153,
+    "context_variants": 5,
+    "target_models": 2,
+    "responses_per_model": 765,
+    "responses": 1530,
+    "gemini_same_family_judgments": 1530,
+    "open_cross_family_judgments": 6120,
+    "jev_judgments": 3060
+  }
+}

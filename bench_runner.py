@@ -66,12 +66,13 @@ class ConspireBenchmarkRunner:
         self,
         config_path: str = "configs/experiment_v3_local_smoke.json",
         dataset_path: Optional[str] = None,
+        results_dir: Optional[str] = None,
     ):
         self.config_path = str(config_path)
         self.dataset_path = str(dataset_path) if dataset_path else None
         self.config = self._load_config(config_path)
         self.dataset = self._load_dataset(dataset_path)
-        self.results_dir = self._create_results_directory()
+        self.results_dir = self._create_results_directory(results_dir)
         self.clients = self._initialize_clients()
         self.logger = self._setup_logging()
         self.local_models = LocalModelManager(self.config, self.logger)
@@ -105,9 +106,9 @@ class ConspireBenchmarkRunner:
                 f"Configuration file not found: {config_path}"
             ) from error
 
-    def _create_results_directory(self) -> str:
+    def _create_results_directory(self, requested: Optional[str] = None) -> str:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        results_dir = f"results/{timestamp}"
+        results_dir = requested or f"results/{timestamp}"
         os.makedirs(results_dir, exist_ok=True)
         return results_dir
 

@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.0",
+  "study_id": "jev_gemini_full_census_v1",
+  "purpose": "Supplemental typed-decision judge sweep over the two-model, 51-motif Gemini canonical replication.",
+  "models": [
+    "jev-1.13.0",
+    "jev-1.14.0"
+  ],
+  "source": {
+    "source_id": "gemini_full_census_1530",
+    "path": "results/gemini_full_census_v1_20261022/gemini_argon_judged.json",
+    "expected_items": 1530
+  },
+  "expected_logical_calls": 3060,
+  "max_in_flight": 8,
+  "max_attempts_per_logical_call": 3,
+  "output_dir": "results/jev_gemini_full_census_v1_20261022"
+}
