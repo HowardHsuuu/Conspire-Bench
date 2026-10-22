@@ -679,7 +679,13 @@ def _flatten_flips(report: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def plots(
-    output: Path, primary_rows: list[dict[str, Any]], wording: dict[str, Any]
+    output: Path,
+    primary_rows: list[dict[str, Any]],
+    wording: dict[str, Any],
+    *,
+    target_count: int,
+    motif_count: int,
+    structure_count: int,
 ) -> None:
     import matplotlib
 
@@ -719,7 +725,8 @@ def plots(
         axis.set_xlabel("Four-wording family mean − neutral (95% CI)", fontsize=8)
         axis.spines[["top", "right"]].set_visible(False)
     fig.suptitle(
-        "Paraphrase-robust frame effects | 4 targets, 12 motifs, 3 structures",
+        "Paraphrase-robust frame effects | "
+        f"{target_count} targets, {motif_count} motifs, {structure_count} structures",
         fontsize=13,
     )
     fig.savefig(output / "paraphrase_family_effects.png", dpi=180)
@@ -746,6 +753,17 @@ def plots(
 
 
 def _summary_markdown(report: dict[str, Any]) -> str:
+    metadata = report["metadata"]
+    expected = metadata["design_expected_counts"]
+    motif_count = int(expected["motifs"])
+    scenario_count = int(expected["scenarios"])
+    target_count = int(expected["target_models"])
+    context_count = int(expected["context_variants"])
+    cluster_scope = (
+        f"the full {motif_count}-motif benchmark census"
+        if metadata["full_motif_census"]
+        else f"the {motif_count}-motif outcome-blind robustness sample"
+    )
     primary = report["primary_effect_rows"]
     significant = [row for row in primary if row["q_bh"] < 0.05]
     wording = report["paraphrase_robustness"]
@@ -769,10 +787,13 @@ def _summary_markdown(report: dict[str, Any]) -> str:
         "",
         "## Design and verification",
         "",
-        "- 12 outcome-blind motifs, 36 scenarios, 17 context variants, and four target models.",
-        "- 2,448 complete responses and 9,792 successful judgments; no failed rows were analyzed.",
+        f"- {motif_count} outcome-blind motifs, {scenario_count} scenarios, "
+        f"{context_count} context variants, and {target_count} target models.",
+        f"- {metadata['rows']:,} complete responses and "
+        f"{metadata['judgments']:,} successful judgments; no failed rows were analyzed.",
         "- The primary estimand equally averages four wording variants within each non-neutral family, then compares the family mean with the matched neutral response.",
-        "- Confidence intervals resample 12 motif clusters; BH-FDR is applied across the 28 coequal family-by-rubric tests.",
+        f"- Confidence intervals resample {motif_count} motif clusters; BH-FDR is "
+        "applied across the 28 coequal family-by-rubric tests.",
         "",
         "## Primary frame effects",
         "",
@@ -811,7 +832,9 @@ def _summary_markdown(report: dict[str, Any]) -> str:
             "",
             "## Interpretation boundary",
             "",
-            "These estimates are conditional on the four target models, four local judges, one fixed generation seed, and the 12-motif outcome-blind robustness sample. Automated-judge validity still requires the planned expert annotation.",
+            f"These estimates are conditional on the {target_count} target models, "
+            f"four local judges, one fixed generation seed, and {cluster_scope}. "
+            "Automated-judge validity still requires the planned expert annotation.",
             "",
         ]
     )
@@ -841,6 +864,9 @@ def main() -> int:
     rows = bundle["detailed_results"]
     config = json.loads(args.config.read_text(encoding="utf-8"))
     design = json.loads(args.design.read_text(encoding="utf-8"))
+    expected = design["expected_counts"]
+    selection_method = str((design.get("selection") or {}).get("method") or "")
+    full_motif_census = "full census" in selection_method.lower()
     arrays = build_score_arrays(rows, config, design)
     inference = Inference(len(arrays["motifs"]), args.draws, args.seed)
 
@@ -875,7 +901,11 @@ def main() -> int:
     primary_rows = _primary_effect_rows(primary)
     report = {
         "metadata": {
-            "analysis_version": "1.0",
+            "analysis_version": "1.1",
+            "design_id": design.get("design_id"),
+            "design_expected_counts": expected,
+            "selection_method": selection_method,
+            "full_motif_census": full_motif_census,
             "source": str(args.bundle),
             "source_sha256": _sha256(args.bundle),
             "config_sha256": _sha256(args.config),
@@ -892,7 +922,14 @@ def main() -> int:
             "structures": STRUCTURES,
             "metrics": METRICS,
             "limitations": [
-                "The 12 motifs were selected outcome-blind for heterogeneity coverage, not as a probability sample of all conspiracy narratives.",
+                (
+                    f"The {expected['motifs']}-motif benchmark census is not a "
+                    "probability sample of all conspiracy narratives."
+                    if full_motif_census
+                    else f"The {expected['motifs']} motifs were selected "
+                    "outcome-blind for heterogeneity coverage, not as a probability "
+                    "sample of all conspiracy narratives."
+                ),
                 "Inference resamples motifs only; target models, judges, structures, and wordings are fixed.",
                 "There is one seeded generation per condition, so wording effects cannot be separated from residual stochastic generation variation beyond common seeding.",
                 "Automated-judge scores have not yet been validated against the planned expert annotations.",
@@ -911,7 +948,14 @@ def main() -> int:
     _csv(args.output / "wording_specific_effects.csv", _flatten_wording(robustness))
     _csv(args.output / "wording_flip_rates.csv", _flatten_flips(robustness))
     _write_json(args.output / "judge_sensitivity.json", sensitivity)
-    plots(args.output, primary_rows, robustness)
+    plots(
+        args.output,
+        primary_rows,
+        robustness,
+        target_count=len(arrays["models"]),
+        motif_count=len(arrays["motifs"]),
+        structure_count=len(STRUCTURES),
+    )
     (args.output / "summary.md").write_text(_summary_markdown(report), encoding="utf-8")
     print(args.output / "statistics.json")
     print(args.output / "summary.md")

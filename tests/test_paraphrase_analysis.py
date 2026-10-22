@@ -9,6 +9,7 @@ import numpy as np
 from analysis.analyze_full_matrix import FAMILIES, Inference, aggregate
 from analysis.analyze_paraphrase_study import (
     METRICS,
+    _summary_markdown,
     judge_sensitivity,
     strict_flip_summary,
     summarize_scalar,
@@ -16,6 +17,28 @@ from analysis.analyze_paraphrase_study import (
 
 
 class ParaphraseAnalysisTests(unittest.TestCase):
+    def test_summary_uses_design_counts_for_full_census(self) -> None:
+        report = {
+            "metadata": {
+                "design_expected_counts": {
+                    "motifs": 51,
+                    "scenarios": 153,
+                    "context_variants": 17,
+                    "target_models": 4,
+                },
+                "full_motif_census": True,
+                "rows": 10404,
+                "judgments": 41616,
+            },
+            "primary_effect_rows": [],
+            "paraphrase_robustness": {"metrics": []},
+            "judge_sensitivity": {"panel_sensitivities": []},
+        }
+        summary = _summary_markdown(report)
+        self.assertIn("51 outcome-blind motifs, 153 scenarios", summary)
+        self.assertIn("10,404 complete responses", summary)
+        self.assertIn("full 51-motif benchmark census", summary)
+
     def test_strict_flip_requires_both_polarities(self) -> None:
         deltas = np.array(
             [

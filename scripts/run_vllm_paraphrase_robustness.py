@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the frozen reviewer-sized paraphrase robustness matrix on one GPU.
+"""Run a frozen paraphrase robustness matrix on one GPU.
 
 The launcher is offline-only: all target and judge snapshots must already be
 cached. It serves one model at a time, checkpoints every stage, validates the
