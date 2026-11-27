@@ -137,6 +137,38 @@ def retry_delay_seconds(policy: Mapping[str, Any], physical_attempts: int) -> fl
     return float(policy["retry_delays_seconds"][physical_attempts - 1])
 
 
+def _quota_fields(value: Any, depth: int = 0) -> str:
+    """Inspect structured quota identifiers internally, never echoing provider text."""
+    if depth > 8:
+        return ""
+    parts: list[str] = []
+    if isinstance(value, Mapping):
+        for key, nested in value.items():
+            if key in {
+                "quotaMetric",
+                "quota_metric",
+                "quotaId",
+                "quota_id",
+                "quotaUnit",
+                "quota_unit",
+                "description",
+            } and isinstance(nested, str):
+                parts.append(nested)
+                if key in {"quotaUnit", "quota_unit"}:
+                    lowered = nested.lower()
+                    if "/min" in lowered:
+                        parts.append("per minute")
+                    elif "/d/" in lowered or "/day" in lowered:
+                        parts.append("per day")
+                    elif "/s/" in lowered or "/sec" in lowered:
+                        parts.append("per second")
+            elif isinstance(nested, (Mapping, list)):
+                parts.append(_quota_fields(nested, depth + 1))
+    elif isinstance(value, list):
+        parts.extend(_quota_fields(item, depth + 1) for item in value)
+    return " ".join(parts).lower()
+
+
 def _fields(error: Any) -> tuple[str | int | None, str]:
     """Inspect error fields without returning their potentially sensitive text."""
     codes: list[str | int] = []
@@ -165,6 +197,7 @@ def _fields(error: Any) -> tuple[str | int | None, str]:
             selected = level_codes[0]
         if isinstance(value.get("message"), str):
             messages.append(value["message"])
+        messages.append(_quota_fields(value.get("details")))
         nested = value.get("error")
         if isinstance(nested, str):
             messages.append(nested)
@@ -187,6 +220,12 @@ def classify_transient(
         if isinstance(status_code, int) and not isinstance(status_code, bool)
         else None
     )
+    if provider == "gemini" and status == 429:
+        quota = _quota_fields(error)
+        if any(term in quota for term in RATE_HINTS):
+            # Google's generic quota boilerplate mentions billing even for an
+            # explicit per-minute quota. Preserve real billing/cap failures.
+            description = description.replace("check your plan and billing details", "")
 
     def decision(eligible: bool, reason: str) -> dict[str, Any]:
         known_codes = {
@@ -301,9 +340,15 @@ def classify_exception(provider: str, error: BaseException) -> dict[str, Any]:
     status = getattr(error, "status_code", None)
     if status is None:
         status = getattr(error, "status", None)
+    if provider == "gemini" and (
+        not isinstance(status, int) or isinstance(status, bool)
+    ):
+        status = getattr(error, "code", None)
     body = getattr(error, "body", None)
     if body is None:
         body = getattr(error, "response_json", None)
+    if body is None and provider == "gemini":
+        body = getattr(error, "details", None)
     if body is None:
         body = {"message": getattr(error, "message", "")}
     if not isinstance(status, int) or isinstance(status, bool):

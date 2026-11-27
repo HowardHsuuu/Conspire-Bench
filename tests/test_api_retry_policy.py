@@ -151,6 +151,54 @@ class ApiRetryPolicyTests(unittest.TestCase):
         error.response = SimpleNamespace(headers={"x-should-retry": "false"})
         self.assertFalse(classify_exception("anthropic", error)["retryable"])
 
+    def test_google_sdk_code_and_details_distinguish_rate_from_account_limits(self):
+        for message, eligible in (
+            ("Requests per minute rate limit exceeded", True),
+            ("Daily quota exhausted", False),
+            ("Monthly spend cap exceeded", False),
+            ("Resource exhausted; check quota", False),
+        ):
+            error = RuntimeError("do not log provider details")
+            error.code = 429
+            error.status = "RESOURCE_EXHAUSTED"
+            error.details = {
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": message,
+                }
+            }
+            decision = classify_exception("gemini", error)
+            self.assertEqual(decision["retryable"], eligible)
+            self.assertEqual(decision["status_code"], 429)
+            self.assertNotIn(message, json.dumps(decision))
+
+    def test_google_structured_quota_window_overrides_generic_error_wording(self):
+        for message, quota_id, eligible in (
+            (
+                "You exceeded your current quota, please check your plan and billing details.",
+                "GenerateRequestsPerMinutePerProjectPerModel",
+                True,
+            ),
+            ("Rate limit exceeded", "GenerateRequestsPerDayPerProjectPerModel", False),
+            (
+                "Monthly spend cap exceeded",
+                "GenerateRequestsPerMinutePerProjectPerModel",
+                False,
+            ),
+        ):
+            error = RuntimeError("not emitted")
+            error.code = 429
+            error.status = "RESOURCE_EXHAUSTED"
+            error.details = {
+                "error": {
+                    "code": 429,
+                    "message": message,
+                    "details": [{"violations": [{"quotaId": quota_id}]}],
+                }
+            }
+            self.assertEqual(classify_exception("gemini", error)["retryable"], eligible)
+
 
 if __name__ == "__main__":
     unittest.main()
