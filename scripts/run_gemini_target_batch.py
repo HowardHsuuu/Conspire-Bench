@@ -153,16 +153,31 @@ def automatic_recovery(
 ) -> bool:
     """Commit an append-only offline review before enabling any paid retry."""
     blocker = state.get("blocked") or {}
-    if blocker.get("type") != "paid_result_requires_review":
+    if blocker.get("type") not in {
+        "paid_result_requires_review",
+        "budget_invariant_breach",
+    }:
         state["retry_policy_stop_reason"] = "not_a_known_logical_result_failure"
         save()
         return False
     try:
-        batch = next(
-            batch
-            for batch in state["batches"]
-            if batch["local_id"] == blocker["local_id"]
-        )
+        if blocker.get("type") == "budget_invariant_breach":
+            candidates = [
+                batch
+                for batch in state["batches"]
+                if batch.get("status") == "accounting_unknown"
+            ]
+            if len(candidates) != 1:
+                state["retry_policy_stop_reason"] = "ambiguous_budget_result_failure"
+                save()
+                return False
+            batch = candidates[0]
+        else:
+            batch = next(
+                batch
+                for batch in state["batches"]
+                if batch["local_id"] == blocker["local_id"]
+            )
         paths = {
             "payload": output / batch["payload_file"],
             "manifest": output / batch["manifest_file"],
@@ -730,7 +745,7 @@ def run(args: argparse.Namespace) -> int:
                             "local_id": batch["local_id"],
                             "at": now(),
                         }
-                    if budget_exposure(state) > cap + 1e-8:
+                    if not errors and budget_exposure(state) > cap + 1e-8:
                         state["blocked"] = {
                             "type": "budget_invariant_breach",
                             "at": now(),
@@ -743,6 +758,15 @@ def run(args: argparse.Namespace) -> int:
                             plan, state, output, retry_policy, cap, save, block_policy
                         ):
                             return 2
+                    # No new submission is possible until the final accounting
+                    # (including old unknown-fee holds) is within the same cap.
+                    if budget_exposure(state) > cap + 1e-8:
+                        state["blocked"] = {
+                            "type": "budget_invariant_breach",
+                            "at": now(),
+                        }
+                        save()
+                        return 2
                 except Exception as error:
                     state["blocked"] = {
                         "type": "result_validation_requires_review",

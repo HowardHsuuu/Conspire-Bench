@@ -324,11 +324,30 @@ def reconcile_transient_batch(
         raise ValueError("The failed batch ID is missing or duplicated")
     batch = candidates[0]
     blocker = state.get("blocked") or {}
+    known_logical_blocker = (
+        blocker.get("type") == "paid_result_requires_review"
+        and blocker.get("local_id") == batch_id
+    )
+    # Older runners could overwrite a proven result-error blocker before the
+    # terminal batch's full reservation was reconciled. Only one already-applied
+    # accounting-unknown batch may be considered; the archived replay below must
+    # still prove every success and failure before any state or fee changes.
+    budget_migration_candidate = (
+        blocker.get("type") == "budget_invariant_breach"
+        and batch.get("status") == "accounting_unknown"
+        and bool(batch.get("applied_at"))
+        and batch.get("request_errors", 0) > 0
+        and [
+            entry.get("local_id")
+            for entry in state["batches"]
+            if entry.get("status") == "accounting_unknown"
+        ]
+        == [batch_id]
+    )
     if (
         batch.get("status") not in {"accounting_unknown", "completed"}
         or not batch.get("remote_id")
-        or blocker.get("type") != "paid_result_requires_review"
-        or blocker.get("local_id") != batch_id
+        or not (known_logical_blocker or budget_migration_candidate)
     ):
         return deny("not_a_known_logical_result_failure")
     if any(
