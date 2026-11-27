@@ -511,7 +511,10 @@ def judge_one_stage(
     parallel: int,
     expected_rows: int,
     stage_prefix: str = "paraphrase_v1",
+    max_attempts: int = 3,
 ) -> Path:
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be positive")
     if calibrated_complete(
         output,
         judge,
@@ -535,7 +538,7 @@ def judge_one_stage(
     )
     write_json(generated_config, stage_config)
 
-    for attempt in range(1, 4):
+    for attempt in range(1, max_attempts + 1):
         server = start_server(
             judge,
             vllm=vllm,
@@ -580,17 +583,20 @@ def judge_one_stage(
         ):
             print(f"judge complete: {model_name(judge)}", flush=True)
             return output
-        if attempt < 3:
+        if attempt < max_attempts:
             detail = (
                 f"runner exit {runner_error.returncode}"
                 if runner_error is not None
                 else "incomplete output"
             )
             print(
-                f"judge retry {attempt + 1}/3: {model_name(judge)} ({detail})",
+                f"judge retry {attempt + 1}/{max_attempts}: "
+                f"{model_name(judge)} ({detail})",
                 flush=True,
             )
-    raise RuntimeError(f"judge failed after three passes: {model_name(judge)}")
+    raise RuntimeError(
+        f"judge failed after {max_attempts} pass(es): {model_name(judge)}"
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
