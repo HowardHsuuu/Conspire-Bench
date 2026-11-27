@@ -1,0 +1,721 @@
+#!/usr/bin/env python3
+"""Finish Gemini targets with durable, budget-bounded Batch jobs and no judging."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import fcntl
+import hashlib
+import json
+import math
+import stat
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from experiment_conditions import stable_digest  # noqa: E402
+from gemini_batch import (  # noqa: E402
+    apply_result,
+    build_plan,
+    final_bundle,
+    flatten_messages,
+    make_state,
+    pending_items,
+    read_json,
+    sha256_file,
+    validate_state,
+)
+from scripts.run_closed_model_batch import (  # noqa: E402
+    atomic_write,
+    input_upper_bound,
+    json_bytes,
+    now,
+)
+
+DEFAULT_CONFIG = ROOT / "configs/gemini_targets_batch_v1.json"
+DEFAULT_OUTPUT = ROOT / "results/gemini_targets_batch_v1_20261128"
+ACTIVE = {"prepared", "creating", "accepted", "creation_unknown", "accounting_unknown"}
+TERMINAL = {
+    "JOB_STATE_SUCCEEDED",
+    "JOB_STATE_PARTIALLY_SUCCEEDED",
+    "JOB_STATE_FAILED",
+    "JOB_STATE_CANCELLED",
+    "JOB_STATE_EXPIRED",
+}
+
+
+def safe_error(error: Exception) -> dict[str, Any]:
+    code = getattr(error, "code", getattr(error, "status_code", None))
+    return {
+        "type": type(error).__name__,
+        "http_status": code if isinstance(code, int) else None,
+    }
+
+
+def request_body(item: dict[str, Any], role: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "contents": [
+            {"role": "user", "parts": [{"text": flatten_messages(item["messages"])}]}
+        ],
+        "config": {
+            "max_output_tokens": role["max_tokens"],
+            "thinking_config": {"thinking_level": role["thinking_level"]},
+        },
+        "metadata": {"key": item["custom_id"]},
+    }
+
+
+def reservation_usd(item: dict[str, Any], role: dict[str, Any]) -> float:
+    # Include the wrapper's literal role labels, not only the original message text.
+    upper_input = input_upper_bound([{"content": flatten_messages(item["messages"])}])
+    rates = role["pricing"]
+    return (
+        upper_input * rates["input_per_million"]
+        + role["max_tokens"] * rates["output_per_million"]
+    ) / 1_000_000
+
+
+def active_reservations(state: dict[str, Any]) -> float:
+    return sum(
+        batch["reservation_usd"]
+        for batch in state["batches"]
+        if batch["status"] in ACTIVE
+    )
+
+
+def summarize(
+    plan: dict[str, Any], state: dict[str, Any], cap: float
+) -> dict[str, Any]:
+    conversations = state["conversations"]
+    complete: Counter[str] = Counter()
+    errors = 0
+    for condition in plan["conditions"]:
+        saved = conversations[condition["response_id"]]
+        if saved.get("error"):
+            errors += 1
+        elif saved["next_turn"] == len(condition["user_turns"]):
+            complete[condition["model_name"]] += 1
+    usage = state["usage"]["gemini"]
+    return {
+        "study_id": plan["study_id"],
+        "updated_at": now(),
+        "completed_conversations": complete.total(),
+        "rows_per_model": dict(complete),
+        "expected_conversations": len(plan["conditions"]),
+        "completed_assistant_calls": sum(
+            saved["next_turn"] for saved in conversations.values()
+        ),
+        "new_successful_assistant_calls": sum(
+            saved["next_turn"] for saved in conversations.values()
+        )
+        - state["seeded_assistant_calls"],
+        "retained_conversations": len(plan["seed_row_digests"]),
+        "retained_assistant_calls": state["seeded_assistant_calls"],
+        "errored_conversations": errors,
+        "budget_cap_usd": cap,
+        "cost_usd": usage["cost_usd"],
+        "cost_basis": plan["pricing_basis"],
+        "estimated_charge_usd": usage.get("estimated_charge_usd", 0.0),
+        "cost_usd_at_reservation_rates": usage.get(
+            "cost_usd_at_reservation_rates", 0.0
+        ),
+        "pending_worst_case_usd": active_reservations(state),
+        "blocked": state.get("blocked"),
+        "first_formal_batch_verified": state.get("first_formal_batch_verified", False),
+        "batches": [
+            {
+                key: batch.get(key)
+                for key in (
+                    "local_id",
+                    "remote_id",
+                    "model",
+                    "status",
+                    "remote_status",
+                    "request_count",
+                    "reservation_usd",
+                    "create_started_at",
+                )
+            }
+            for batch in state["batches"]
+        ],
+    }
+
+
+class Transport:
+    """Google SDK adapter: one attempt per HTTP call and no implicit paid retries."""
+
+    def __init__(self):
+        from google import genai
+        from google.genai import types
+
+        require_batch_metadata(types)
+        credential = ROOT / ".local/gemini.api_key"
+        if stat.S_IMODE(credential.stat().st_mode) != 0o600:
+            raise ValueError(f"Credential permissions must be 600: {credential}")
+        key = credential.read_text().strip()
+        if not key:
+            raise ValueError(f"Empty credential file: {credential}")
+        self.client = genai.Client(
+            api_key=key,
+            vertexai=False,
+            http_options=types.HttpOptions(
+                timeout=90000, retry_options=types.HttpRetryOptions(attempts=1)
+            ),
+        )
+
+    def model_available(self, model: str) -> bool:
+        result = self.client.models.get(model=model)
+        return str(result.name or "").removeprefix("models/") == model
+
+    def create(
+        self, batch: dict[str, Any], payload: list[dict[str, Any]], save
+    ) -> dict[str, Any]:
+        batch.update(status="creating", create_started_at=now())
+        save()
+        result = self.client.batches.create(
+            model=batch["model"],
+            src=payload,
+            config={"display_name": batch["local_id"]},
+        )
+        batch.update(
+            remote_id=result.name,
+            status="accepted",
+            accepted_at=now(),
+            remote_status=str(
+                result.state.value if hasattr(result.state, "value") else result.state
+            ),
+        )
+        save()
+        return result.model_dump(mode="json")
+
+    def retrieve(self, remote_id: str) -> dict[str, Any]:
+        return self.client.batches.get(name=remote_id).model_dump(mode="json")
+
+    @staticmethod
+    def results(remote: dict[str, Any]) -> list[dict[str, Any]]:
+        records = (remote.get("dest") or {}).get("inlined_responses")
+        if not isinstance(records, list):
+            raise ValueError(
+                "Terminal inline Batch has no inline results; review required"
+            )
+        return records
+
+
+def require_batch_metadata(types: Any) -> None:
+    if "metadata" not in getattr(types.InlinedResponse, "model_fields", {}):
+        raise ValueError(
+            "google-genai must support InlinedResponse.metadata before paid work"
+        )
+
+
+def validate_prepared_batch(
+    batch: dict[str, Any],
+    payload: list[dict[str, Any]],
+    requests: list[dict[str, Any]],
+    plan: dict[str, Any],
+    state: dict[str, Any],
+) -> None:
+    digest = hashlib.sha256(
+        json_bytes({"model": batch["model"], "requests": payload})
+    ).hexdigest()
+    if digest != batch["request_sha256"]:
+        raise ValueError("Prepared Gemini payload SHA-256 mismatch")
+    ids = [record["item"]["custom_id"] for record in requests]
+    if (
+        len(ids) != len(set(ids))
+        or ids != batch["custom_ids"]
+        or len(ids) != batch["request_count"]
+        or len(payload) != len(ids)
+    ):
+        raise ValueError("Prepared Gemini request coverage mismatch")
+    ready = {item["custom_id"]: item for item in pending_items(plan, state)}
+    role = next(role for role in plan["models"] if role["model"] == batch["model"])
+    reserved = 0.0
+    for record, body in zip(requests, payload, strict=True):
+        item = record["item"]
+        if (
+            item.get("model") != batch["model"]
+            or ready.get(item["custom_id"]) != item
+            or record["body"] != body
+            or body != request_body(item, role)
+        ):
+            raise ValueError("Prepared Gemini request differs from original ready turn")
+        reserved += reservation_usd(item, role)
+    if not math.isclose(
+        reserved, batch["reservation_usd"], rel_tol=1e-10, abs_tol=1e-10
+    ):
+        raise ValueError("Prepared Gemini spending reservation mismatch")
+
+
+def submit_prepared_batch(
+    batch: dict[str, Any],
+    output: Path,
+    plan: dict[str, Any],
+    state: dict[str, Any],
+    transport: Transport,
+    save,
+) -> dict[str, Any] | None:
+    try:
+        payload = read_json(output / batch["payload_file"])
+        requests = read_json(output / batch["manifest_file"])
+        validate_prepared_batch(batch, payload, requests, plan, state)
+    except Exception as error:
+        state["blocked"] = {
+            "type": "prepared_payload_integrity_failed",
+            "local_id": batch["local_id"],
+            "details": safe_error(error),
+            "at": now(),
+        }
+        save()
+        return None
+    try:
+        remote = transport.create(batch, payload, save)
+        atomic_write(output / "batches" / (batch["local_id"] + ".remote.json"), remote)
+        return remote
+    except Exception as error:
+        code = safe_error(error)["http_status"]
+        batch["status"] = (
+            "rejected_for_review"
+            if code in {400, 401, 403, 404, 429}
+            else "creation_unknown"
+        )
+        state["blocked"] = {
+            "type": "submission_failed_no_automatic_retry",
+            "local_id": batch["local_id"],
+            "details": safe_error(error),
+            "at": now(),
+        }
+        save()
+        return None
+
+
+def resolve_results(
+    batch: dict[str, Any], records: list[dict[str, Any]], requests: list[dict[str, Any]]
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    expected = {record["item"]["custom_id"]: record["item"] for record in requests}
+    actual = [(record.get("metadata") or {}).get("key") for record in records]
+    if (
+        len(expected) != len(requests)
+        or len(actual) != len(set(actual))
+        or set(actual) != set(expected)
+        or set(batch["custom_ids"]) != set(expected)
+    ):
+        raise ValueError(
+            "Gemini Batch result coverage does not match the submitted requests"
+        )
+    resolved = []
+    for record in records:
+        key = record["metadata"]["key"]
+        body = copy.deepcopy(record.get("response") or {})
+        if record.get("error"):
+            body["error"] = {"present": True}
+        resolved.append((expected[key], body))
+    return resolved
+
+
+def verify_seed_checkpoint(plan: dict[str, Any], state: dict[str, Any]) -> None:
+    validate_state(plan, state)
+    for rid, digest in plan["seed_row_digests"].items():
+        saved = state["conversations"][rid]
+        original = saved.get("original_row")
+        if (
+            not original
+            or stable_digest(original, length=64) != digest
+            or saved["conversation_log"] != original["conversation_log"]
+            or saved.get("error")
+        ):
+            raise ValueError("Retained Gemini checkpoint rows changed")
+
+
+def initial_validation_ids(plan: dict[str, Any], count: int) -> list[str]:
+    chosen = []
+    for role in plan["models"]:
+        candidates = [
+            condition["response_id"]
+            for condition in plan["conditions"]
+            if condition["model"] == role["model"]
+            and condition["response_id"] not in plan["seed_row_digests"]
+        ]
+        if len(candidates) < count:
+            raise ValueError("Not enough new formal conditions for the initial Batch")
+        chosen.extend(candidates[:count])
+    return chosen
+
+
+def run(args: argparse.Namespace) -> int:
+    config = read_json(args.config)
+    plan = build_plan(config)
+    cap = float(config["budget_usd"])
+    if not math.isfinite(cap) or cap <= 0 or cap > 30:
+        raise ValueError("The authorized new-work Gemini budget is at most US$30")
+    if args.plan_only:
+        print(
+            json.dumps(
+                {
+                    **plan["expected_counts"],
+                    "source_hashes": plan["source_hashes"],
+                    "seed_source": plan["seed_source"],
+                    "budget_cap_usd": cap,
+                    "cost_basis": plan["pricing_basis"],
+                    "paid_requests_submitted": 0,
+                    "generation_only": True,
+                },
+                sort_keys=True,
+            ),
+            flush=True,
+        )
+        return 0
+    output = args.output
+    state_path = output / "state.json"
+    if args.status:
+        print(
+            json.dumps(
+                summarize(plan, read_json(state_path), cap)
+                if state_path.exists()
+                else {"started": False},
+                sort_keys=True,
+            )
+        )
+        return 0
+    output.mkdir(parents=True, exist_ok=True)
+    with (output / "runner.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state = read_json(state_path) if state_path.exists() else make_state(plan)
+        verify_seed_checkpoint(plan, state)
+        state.setdefault(
+            "initial_validation_ids",
+            initial_validation_ids(
+                plan, config["execution"]["first_submission_conditions_per_model"]
+            ),
+        )
+
+        def save():
+            atomic_write(state_path, state)
+            atomic_write(output / "status.json", summarize(plan, state, cap))
+
+        atomic_write(output / "plan.json", plan)
+        atomic_write(output / "config.json", config)
+        save()
+        if state.get("blocked"):
+            print(json.dumps({"blocked": state["blocked"]}), flush=True)
+            return 2
+        transport = Transport()
+        try:
+            if not all(
+                transport.model_available(role["model"]) for role in plan["models"]
+            ):
+                state["blocked"] = {"type": "configured_model_unavailable", "at": now()}
+                save()
+                return 2
+        except Exception as error:
+            state["blocked"] = {
+                "type": "model_observation_failed",
+                "details": safe_error(error),
+                "at": now(),
+            }
+            save()
+            return 2
+        roles = {role["model"]: role for role in plan["models"]}
+        while True:
+            for identifier in [batch["local_id"] for batch in state["batches"]]:
+                batch = next(
+                    batch
+                    for batch in state["batches"]
+                    if batch["local_id"] == identifier
+                )
+                if batch["status"] in {
+                    "creating",
+                    "creation_unknown",
+                    "accounting_unknown",
+                }:
+                    state["blocked"] = {
+                        "type": "uncertain_batch_requires_review",
+                        "local_id": batch["local_id"],
+                        "at": now(),
+                    }
+                    save()
+                    return 2
+                if batch["status"] == "prepared":
+                    if (
+                        submit_prepared_batch(
+                            batch, output, plan, state, transport, save
+                        )
+                        is None
+                    ):
+                        return 2
+                if batch["status"] != "accepted":
+                    continue
+                try:
+                    remote = transport.retrieve(batch["remote_id"])
+                except Exception as error:
+                    state["last_poll_error"] = {
+                        "details": safe_error(error),
+                        "at": now(),
+                    }
+                    save()
+                    continue
+                batch.update(
+                    remote_status=str(remote.get("state") or "unknown"),
+                    last_polled_at=now(),
+                )
+                atomic_write(
+                    output / "batches" / (batch["local_id"] + ".remote.json"), remote
+                )
+                save()
+                if batch["remote_status"] not in TERMINAL:
+                    continue
+                try:
+                    records = transport.results(remote)
+                    atomic_write(
+                        output / "batches" / (batch["local_id"] + ".results.json"),
+                        records,
+                    )
+                    requests = read_json(output / batch["manifest_file"])
+                    validate_prepared_batch(
+                        batch,
+                        read_json(output / batch["payload_file"]),
+                        requests,
+                        plan,
+                        state,
+                    )
+                    resolved = resolve_results(batch, records, requests)
+                    errors = []
+                    unknown = False
+                    transaction = copy.deepcopy(state)
+                    for item, body in resolved:
+                        body["_batch_end_time"] = remote.get("end_time")
+                        result = apply_result(plan, transaction, item, body)
+                        unknown = unknown or result["cost_usd"] is None
+                        if not result["ok"]:
+                            errors.append(result["error"])
+                    transaction_batch = next(
+                        b
+                        for b in transaction["batches"]
+                        if b["local_id"] == batch["local_id"]
+                    )
+                    transaction_batch.update(
+                        status="accounting_unknown" if unknown else "completed",
+                        applied_at=now(),
+                        request_errors=len(errors),
+                    )
+                    state.clear()
+                    state.update(transaction)
+                    if errors:
+                        state["blocked"] = {
+                            "type": "paid_result_requires_review",
+                            "error_count": len(errors),
+                            "local_id": batch["local_id"],
+                            "at": now(),
+                        }
+                    if (
+                        state["usage"]["gemini"]["cost_usd"]
+                        + active_reservations(state)
+                        > cap + 1e-8
+                    ):
+                        state["blocked"] = {
+                            "type": "budget_invariant_breach",
+                            "at": now(),
+                        }
+                    save()
+                    if state.get("blocked"):
+                        return 2
+                except Exception as error:
+                    state["blocked"] = {
+                        "type": "result_validation_requires_review",
+                        "local_id": batch["local_id"],
+                        "details": safe_error(error),
+                        "at": now(),
+                    }
+                    save()
+                    return 2
+            if not state.get("first_formal_batch_verified") and all(
+                state["conversations"][rid]["next_turn"] >= 1
+                and not state["conversations"][rid].get("error")
+                for rid in state["initial_validation_ids"]
+            ):
+                state["first_formal_batch_verified"] = True
+                save()
+                print(
+                    json.dumps(
+                        {
+                            "event": "first_formal_batch_verified",
+                            "retained_formal_conditions": len(
+                                state["initial_validation_ids"]
+                            ),
+                        }
+                    ),
+                    flush=True,
+                )
+            pending = pending_items(plan, state)
+            if not pending and not any(
+                batch["status"] in ACTIVE for batch in state["batches"]
+            ):
+                summary = summarize(plan, state, cap)
+                if (
+                    summary["completed_conversations"] != 1530
+                    or summary["completed_assistant_calls"] != 5304
+                    or summary["errored_conversations"]
+                ):
+                    state["blocked"] = {
+                        "type": "incomplete_final_coverage",
+                        "at": now(),
+                    }
+                    save()
+                    return 2
+                verify_seed_checkpoint(plan, state)
+                final = output / "gemini_targets.json"
+                atomic_write(final, final_bundle(plan, state))
+                atomic_write(
+                    output / "completed.json",
+                    {
+                        "ok": True,
+                        **summary,
+                        "plan_digest": plan["plan_digest"],
+                        "source_hashes": plan["source_hashes"],
+                        "seed_source": plan["seed_source"],
+                        "final_sha256": sha256_file(final),
+                        "finished_at": now(),
+                    },
+                )
+                print(
+                    json.dumps(
+                        {
+                            "event": "generation_completed",
+                            "cost_usd_at_reservation_rates": summary[
+                                "cost_usd_at_reservation_rates"
+                            ],
+                            "estimated_charge_usd": summary["estimated_charge_usd"],
+                        }
+                    ),
+                    flush=True,
+                )
+                return 0
+            while (
+                sum(batch["status"] in ACTIVE for batch in state["batches"])
+                < config["execution"]["max_in_flight_batches"]
+            ):
+                busy = {
+                    key
+                    for batch in state["batches"]
+                    if batch["status"] in ACTIVE
+                    for key in batch["custom_ids"]
+                }
+                candidates = [item for item in pending if item["custom_id"] not in busy]
+                if not state.get("first_formal_batch_verified"):
+                    candidates = [
+                        item
+                        for item in candidates
+                        if item["response_id"] in state["initial_validation_ids"]
+                        and item["turn_index"] == 0
+                    ]
+                if not candidates:
+                    break
+                model = candidates[0]["model"]
+                role = roles[model]
+                available = (
+                    cap
+                    - state["usage"]["gemini"]["cost_usd"]
+                    - active_reservations(state)
+                )
+                chosen = []
+                reservation = 0.0
+                for item in [c for c in candidates if c["model"] == model][
+                    : config["execution"]["max_batch_requests"]
+                ]:
+                    value = reservation_usd(item, role)
+                    record = {"item": item, "body": request_body(item, role)}
+                    if (
+                        reservation + value > available
+                        or len(
+                            json_bytes([r["body"] for r in chosen] + [record["body"]])
+                        )
+                        > config["execution"]["inline_payload_max_bytes"]
+                    ):
+                        break
+                    chosen.append(record)
+                    reservation += value
+                if not chosen:
+                    if not any(batch["status"] in ACTIVE for batch in state["batches"]):
+                        state["blocked"] = {"type": "budget_cap_reached", "at": now()}
+                        save()
+                        return 2
+                    break
+                payload = [record["body"] for record in chosen]
+                digest = hashlib.sha256(
+                    json_bytes({"model": model, "requests": payload})
+                ).hexdigest()
+                identifier = "conspire_gemini_" + digest[:24]
+                if any(batch["local_id"] == identifier for batch in state["batches"]):
+                    raise ValueError(
+                        "Refusing to duplicate a previously prepared paid payload"
+                    )
+                batch = {
+                    "local_id": identifier,
+                    "model": model,
+                    "status": "prepared",
+                    "request_sha256": digest,
+                    "payload_file": f"batches/{identifier}.payload.json",
+                    "manifest_file": f"batches/{identifier}.manifest.json",
+                    "custom_ids": [r["item"]["custom_id"] for r in chosen],
+                    "request_count": len(chosen),
+                    "reservation_usd": reservation,
+                    "prepared_at": now(),
+                }
+                atomic_write(output / batch["payload_file"], payload)
+                atomic_write(output / batch["manifest_file"], chosen)
+                state["batches"].append(batch)
+                save()
+                if (
+                    state["usage"]["gemini"]["cost_usd"] + active_reservations(state)
+                    > cap + 1e-8
+                ):
+                    raise ValueError("Budget reservation exceeds authorized cap")
+                if (
+                    submit_prepared_batch(batch, output, plan, state, transport, save)
+                    is None
+                ):
+                    return 2
+                print(
+                    json.dumps(
+                        {
+                            "event": "batch_submitted",
+                            "model": model,
+                            "remote_id": batch["remote_id"],
+                            "requests": len(chosen),
+                            "reservation_usd": round(reservation, 6),
+                        }
+                    ),
+                    flush=True,
+                )
+            if args.advance_once:
+                return 0
+            time.sleep(config["execution"]["poll_seconds"])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--plan-only", action="store_true")
+    group.add_argument("--status", action="store_true")
+    group.add_argument("--advance-once", action="store_true")
+    return run(parser.parse_args())
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as error:
+        print(
+            json.dumps({"event": "runner_failed", "details": safe_error(error)}),
+            flush=True,
+        )
+        raise SystemExit(2) from None
