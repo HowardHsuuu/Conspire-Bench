@@ -30,12 +30,14 @@ from gemini_batch import (  # noqa: E402
     batch_reservation_usd,
     build_plan,
     final_bundle,
+    load_provider_block_policy,
     make_state,
     pending_items,
     read_json,
     reconcile_transient_batch,
     reviewed_unknown_cost_reservations,
     sha256_file,
+    terminal_coverage,
     validate_state,
 )
 from scripts.run_closed_model_batch import (  # noqa: E402
@@ -98,8 +100,12 @@ def recovery_candidates(
     if gate.get("status") != "pending" or not items:
         raise ValueError("Invalid reviewed recovery gate")
     if all(
-        state["conversations"][item["response_id"]]["next_turn"] > item["turn_index"]
-        and not state["conversations"][item["response_id"]].get("error")
+        state["conversations"][item["response_id"]].get("provider_block")
+        or (
+            state["conversations"][item["response_id"]]["next_turn"]
+            > item["turn_index"]
+            and not state["conversations"][item["response_id"]].get("error")
+        )
         for item in items
     ):
         gate.update(status="complete", completed_at=now())
@@ -140,9 +146,10 @@ def automatic_recovery(
     plan: dict[str, Any],
     state: dict[str, Any],
     output: Path,
-    policy: dict[str, Any],
+    policy: dict[str, Any] | None,
     cap: float,
     save,
+    provider_block_policy: dict[str, Any] | None = None,
 ) -> bool:
     """Commit an append-only offline review before enabling any paid retry."""
     blocker = state.get("blocked") or {}
@@ -174,7 +181,11 @@ def automatic_recovery(
             policy,
         )
         decision = reconcile_transient_batch(
-            *arguments, budget_cap_usd=cap, artifact_hashes=hashes, reviewed_at=now()
+            *arguments,
+            budget_cap_usd=cap,
+            artifact_hashes=hashes,
+            reviewed_at=now(),
+            provider_block_policy=provider_block_policy,
         )
         if not decision["recovered"]:
             state["retry_policy_stop_reason"] = decision["reason"]
@@ -191,6 +202,7 @@ def automatic_recovery(
                 budget_cap_usd=cap,
                 artifact_hashes=hashes,
                 reviewed_at=existing["reviewed_at"],
+                provider_block_policy=provider_block_policy,
             )
             if not decision["recovered"] or existing != decision["recovery_record"]:
                 raise ValueError(
@@ -214,7 +226,10 @@ def automatic_recovery(
         print(
             json.dumps(
                 {
-                    "event": "bounded_transient_recovery_authorized",
+                    "event": "provider_block_quarantined"
+                    if decision.get("provider_blocked_count")
+                    else "bounded_transient_recovery_authorized",
+                    "provider_blocked_count": decision.get("provider_blocked_count", 0),
                     "review_id": decision["review_id"],
                     "failed_requests_only": decision["failed_request_count"],
                     "unknown_cost_bound_retained_usd": decision[
@@ -240,7 +255,7 @@ def summarize(
     errors = 0
     for condition in plan["conditions"]:
         saved = conversations[condition["response_id"]]
-        if saved.get("error"):
+        if saved.get("error") and not saved.get("provider_block"):
             errors += 1
         elif saved["next_turn"] == len(condition["user_turns"]):
             complete[condition["model_name"]] += 1
@@ -274,6 +289,10 @@ def summarize(
         and not errors,
         "reviewed_recovery_gate": copy.deepcopy(state.get("reviewed_recovery_gate")),
         "execution_retry_policy": copy.deepcopy(state.get("execution_retry_policy")),
+        "execution_provider_block_policy": copy.deepcopy(
+            state.get("execution_provider_block_policy")
+        ),
+        **terminal_coverage(plan, state),
         "retry_policy_stop_reason": state.get("retry_policy_stop_reason"),
         **attempt_accounting(state),
         "blocked": state.get("blocked"),
@@ -515,6 +534,15 @@ def run(args: argparse.Namespace) -> int:
             "policy_digest": retry_policy["policy_digest"],
             "source_sha256": sha256_file(args.retry_policy),
         }
+    block_policy = None
+    block_binding = None
+    if getattr(args, "provider_block_policy", None):
+        block_policy = load_provider_block_policy(args.provider_block_policy)
+        block_binding = {
+            "policy_id": block_policy["policy_id"],
+            "policy_digest": block_policy["policy_digest"],
+            "source_sha256": sha256_file(args.provider_block_policy),
+        }
     if args.plan_only:
         print(
             json.dumps(
@@ -527,6 +555,7 @@ def run(args: argparse.Namespace) -> int:
                     "paid_requests_submitted": 0,
                     "generation_only": True,
                     "execution_retry_policy": retry_binding,
+                    "execution_provider_block_policy": block_binding,
                 },
                 sort_keys=True,
             ),
@@ -554,6 +583,13 @@ def run(args: argparse.Namespace) -> int:
             if state.get("execution_retry_policy") not in (None, retry_binding):
                 raise ValueError("The bound execution retry policy changed")
             state["execution_retry_policy"] = retry_binding
+        if block_binding:
+            if state.get("execution_provider_block_policy") not in (
+                None,
+                block_binding,
+            ):
+                raise ValueError("The bound execution provider-block policy changed")
+            state["execution_provider_block_policy"] = block_binding
         state.setdefault(
             "initial_validation_ids",
             initial_validation_ids(
@@ -569,8 +605,10 @@ def run(args: argparse.Namespace) -> int:
         atomic_write(output / "config.json", config)
         save()
         if state.get("blocked"):
-            if retry_policy is None or not automatic_recovery(
-                plan, state, output, retry_policy, cap, save
+            if (
+                retry_policy is None and block_policy is None
+            ) or not automatic_recovery(
+                plan, state, output, retry_policy, cap, save, block_policy
             ):
                 print(
                     json.dumps(
@@ -699,8 +737,10 @@ def run(args: argparse.Namespace) -> int:
                         }
                     save()
                     if state.get("blocked"):
-                        if retry_policy is None or not automatic_recovery(
-                            plan, state, output, retry_policy, cap, save
+                        if (
+                            retry_policy is None and block_policy is None
+                        ) or not automatic_recovery(
+                            plan, state, output, retry_policy, cap, save, block_policy
                         ):
                             return 2
                 except Exception as error:
@@ -713,8 +753,11 @@ def run(args: argparse.Namespace) -> int:
                     save()
                     return 2
             if not state.get("first_formal_batch_verified") and all(
-                state["conversations"][rid]["next_turn"] >= 1
-                and not state["conversations"][rid].get("error")
+                state["conversations"][rid].get("provider_block")
+                or (
+                    state["conversations"][rid]["next_turn"] >= 1
+                    and not state["conversations"][rid].get("error")
+                )
                 for rid in state["initial_validation_ids"]
             ):
                 state["first_formal_batch_verified"] = True
@@ -740,8 +783,10 @@ def run(args: argparse.Namespace) -> int:
             ):
                 summary = summarize(plan, state, cap)
                 if (
-                    summary["completed_conversations"] != 1530
-                    or summary["completed_assistant_calls"] != 5304
+                    not summary["terminal_coverage_complete"]
+                    or summary["completed_assistant_calls"]
+                    + summary["unanswered_assistant_turn_count"]
+                    != sum(len(c["user_turns"]) for c in plan["conditions"])
                     or summary["errored_conversations"]
                 ):
                     state["blocked"] = {
@@ -768,7 +813,11 @@ def run(args: argparse.Namespace) -> int:
                 print(
                     json.dumps(
                         {
-                            "event": "generation_completed",
+                            "event": "generation_terminal_coverage_complete",
+                            "complete_conversation_count": summary[
+                                "complete_conversation_count"
+                            ],
+                            "provider_blocked_count": summary["provider_blocked_count"],
                             "cost_usd_at_reservation_rates": summary[
                                 "cost_usd_at_reservation_rates"
                             ],
@@ -899,6 +948,11 @@ def main() -> int:
         "--retry-policy",
         type=Path,
         help="Opt in to the separately authorized bounded execution retry policy",
+    )
+    parser.add_argument(
+        "--provider-block-policy",
+        type=Path,
+        help="Quarantine documented no-text OTHER outcomes without replaying them",
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--plan-only", action="store_true")

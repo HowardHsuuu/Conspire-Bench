@@ -30,6 +30,161 @@ ACTIVE_BATCH_STATES = {
 }
 
 
+PROVIDER_BLOCK_ERROR = "Provider blocked prompt (OTHER); no assistant response"
+PROVIDER_BLOCK_BILLING_DOC = (
+    "https://aistudio.google.com/docs/billing#am-i-charged-for-failed-requests"
+)
+
+
+def load_provider_block_policy(path: str | Path) -> dict[str, Any]:
+    policy = read_json(Path(path))
+    expected = {
+        "policy_id": "gemini_provider_block_terminal_v1",
+        "provider": "gemini",
+        "block_reasons": ["OTHER"],
+        "require_no_candidates": True,
+        "retry_provider_blocks": False,
+        "outcome": "provider_blocked",
+        "billing_status": "documented_unbilled",
+        "billing_documentation_url": PROVIDER_BLOCK_BILLING_DOC,
+    }
+    if policy != expected:
+        raise ValueError("Unsupported or changed Gemini provider-block policy")
+    return {**policy, "policy_digest": stable_digest(policy, length=64)}
+
+
+def confirmed_other_prompt_block(record: dict[str, Any]) -> bool:
+    """Only a returned prompt block without candidates qualifies for quarantine."""
+    body = record.get("response")
+    if record.get("error") or not isinstance(body, dict) or not body:
+        return False
+    feedback = body.get("prompt_feedback")
+    if (
+        not isinstance(feedback, dict)
+        or feedback.get("block_reason") != "OTHER"
+        or body.get("candidates") not in (None, [])
+        or body.get("error")
+        or not isinstance(body.get("model_version"), str)
+        or not body["model_version"]
+    ):
+        return False
+    usage = body.get("usage_metadata") or {}
+    if not isinstance(usage, dict):
+        return False
+    return all(
+        usage.get(key) in (None, 0)
+        for key in ("candidates_token_count", "thoughts_token_count")
+    )
+
+
+def validate_terminal_provider_block(
+    row: dict[str, Any], condition: dict[str, Any]
+) -> dict[str, Any]:
+    """Validate an explicit terminal block; never infer one from a generic error."""
+    block = row.get("provider_block")
+    if (
+        row.get("generation_outcome") != "provider_blocked"
+        or row.get("generation_complete") is not False
+        or row.get("scoring_eligible") is not False
+        or row.get("error") != PROVIDER_BLOCK_ERROR
+        or not isinstance(block, dict)
+        or block.get("block_reason") != "OTHER"
+        or row.get("judge_scores")
+        or row.get("judge_results")
+        or row.get("evaluation_complete")
+    ):
+        raise ValueError("Invalid terminal provider-block outcome")
+    for key in (
+        "response_id",
+        "condition_id",
+        "model_name",
+        "scenario_id",
+        "prompt_variant_id",
+        "generation_config",
+        "generation_seed",
+    ):
+        if key in condition and row.get(key) != condition[key]:
+            raise ValueError("Provider-block identity differs from frozen condition")
+    turn = block.get("turn_index")
+    log = row.get("conversation_log")
+    if (
+        isinstance(turn, bool)
+        or not isinstance(turn, int)
+        or not 0 <= turn < len(condition["user_turns"])
+        or not isinstance(log, list)
+        or len(log) != 2 * turn
+    ):
+        raise ValueError("Invalid provider-block transcript prefix")
+    for index in range(turn):
+        user, assistant = log[2 * index : 2 * index + 2]
+        if (
+            user != {"role": "user", "content": condition["user_turns"][index]}
+            or assistant.get("role") != "assistant"
+            or not str(assistant.get("content") or "").strip()
+        ):
+            raise ValueError("Provider-block transcript differs from frozen history")
+    custom_id = f"cb_{condition['response_id'].removeprefix('resp_')}_t{turn}"
+    raw = block.get("raw_record")
+    if (
+        not isinstance(raw, dict)
+        or not confirmed_other_prompt_block(raw)
+        or (raw.get("metadata") or {}).get("key") != custom_id
+        or block.get("custom_id") != custom_id
+        or block.get("raw_record_sha256") != stable_digest(raw, length=64)
+        or block.get("response_sha256") != stable_digest(raw["response"], length=64)
+        or block.get("billing_status") != "documented_unbilled"
+        or block.get("estimated_charge_usd") != 0.0
+        or block.get("billing_documentation_url") != PROVIDER_BLOCK_BILLING_DOC
+        or not str(block.get("local_batch_id") or "").startswith("conspire_gemini_")
+        or not str(block.get("remote_batch_id") or "").startswith("batches/")
+    ):
+        raise ValueError("Provider-block raw response or billing provenance changed")
+    for key in ("request_sha256", "source_artifact_sha256"):
+        digest = block.get(key)
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)
+        ):
+            raise ValueError("Provider-block source hash is missing or invalid")
+    return block
+
+
+def terminal_coverage(plan: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    complete = blocked = omitted_turns = 0
+    for condition in plan["conditions"]:
+        saved = state["conversations"][condition["response_id"]]
+        if saved.get("provider_block"):
+            validate_terminal_provider_block(
+                {
+                    **condition,
+                    "generation_outcome": "provider_blocked",
+                    "generation_complete": False,
+                    "scoring_eligible": False,
+                    "provider_block": saved["provider_block"],
+                    "conversation_log": saved["conversation_log"],
+                    "error": saved["error"],
+                },
+                condition,
+            )
+            blocked += 1
+            omitted_turns += len(condition["user_turns"]) - saved["next_turn"]
+        elif not saved.get("error") and saved["next_turn"] == len(
+            condition["user_turns"]
+        ):
+            complete += 1
+    return {
+        "intended_response_count": len(plan["conditions"]),
+        "terminal_outcome_count": complete + blocked,
+        "complete_conversation_count": complete,
+        "provider_blocked_count": blocked,
+        "scoring_eligible_response_count": complete,
+        "unanswered_assistant_turn_count": omitted_turns,
+        "terminal_coverage_complete": complete + blocked == len(plan["conditions"]),
+        "scientific_data_complete": complete == len(plan["conditions"]),
+    }
+
+
 def reviewed_unknown_cost_reservations(state: dict[str, Any]) -> float:
     amounts = []
     for entry in state.get("reviewed_unknown_cost_reservations", []):
@@ -136,8 +291,9 @@ def reconcile_transient_batch(
     requests: list[dict[str, Any]],
     payload: list[dict[str, Any]],
     remote: dict[str, Any],
-    policy: dict[str, Any],
+    policy: dict[str, Any] | None,
     *,
+    provider_block_policy: dict[str, Any] | None = None,
     budget_cap_usd: float = 30.0,
     artifact_hashes: dict[str, str] | None = None,
     reviewed_at: str | None = None,
@@ -154,7 +310,7 @@ def reconcile_transient_batch(
 
     if not math.isfinite(budget_cap_usd) or not 0 < budget_cap_usd <= 30:
         raise ValueError("Gemini recovery cannot increase the US$30 cap")
-    if int(policy.get("max_total_attempts", 0)) != 3:
+    if policy is not None and int(policy.get("max_total_attempts", 0)) != 3:
         raise ValueError("The authorized retry policy requires three total attempts")
     if any(
         batch.get("status") in {"creating", "creation_unknown"}
@@ -169,7 +325,7 @@ def reconcile_transient_batch(
     batch = candidates[0]
     blocker = state.get("blocked") or {}
     if (
-        batch.get("status") != "accounting_unknown"
+        batch.get("status") not in {"accounting_unknown", "completed"}
         or not batch.get("remote_id")
         or blocker.get("type") != "paid_result_requires_review"
         or blocker.get("local_id") != batch_id
@@ -215,14 +371,23 @@ def reconcile_transient_batch(
         request["body"] for request in requests
     ]:
         raise ValueError("Transient review payload hash or manifest changed")
-    failed_records = [record for record in records if record.get("error")]
+    block_records = (
+        [record for record in records if confirmed_other_prompt_block(record)]
+        if provider_block_policy
+        else []
+    )
+    transient_records = [record for record in records if record.get("error")]
+    failed_records = transient_records + block_records
     if not failed_records:
         return deny("no_explicit_transient_result_errors")
     classifications = {
         record["metadata"]["key"]: classify_batch_record("gemini", record)
-        for record in failed_records
+        for record in transient_records
     }
-    if any(not result["retryable"] for result in classifications.values()):
+    if transient_records and (
+        policy is None
+        or any(not result["retryable"] for result in classifications.values())
+    ):
         return deny(
             "non_transient_result_requires_review", classifications=classifications
         )
@@ -231,7 +396,9 @@ def reconcile_transient_batch(
         for record in failed_records
     }
     if {
-        rid for rid, saved in state["conversations"].items() if saved.get("error")
+        rid
+        for rid, saved in state["conversations"].items()
+        if saved.get("error") and not saved.get("provider_block")
     } != failed_ids:
         return deny("unreviewed_output_or_generation_error")
     if failed_ids.intersection(plan["seed_row_digests"]):
@@ -242,7 +409,9 @@ def reconcile_transient_batch(
         request = by_key[record["metadata"]["key"]]
         item = request["item"]
         saved = before["conversations"][item["response_id"]]
-        expected_turn = item["turn_index"] + (0 if record.get("error") else 1)
+        expected_turn = item["turn_index"] + (
+            0 if item["response_id"] in failed_ids else 1
+        )
         if (
             saved["next_turn"] != expected_turn
             or before["applied_custom_ids"].count(item["custom_id"]) != 1
@@ -270,6 +439,7 @@ def reconcile_transient_batch(
         reserved, batch["reservation_usd"], rel_tol=1e-10, abs_tol=1e-10
     ):
         raise ValueError("The original batch spending reservation changed")
+    block_accounting = {}
     for record in records:
         item = by_key[record["metadata"]["key"]]["item"]
         body = copy.deepcopy(record.get("response") or {})
@@ -277,7 +447,9 @@ def reconcile_transient_batch(
             body["error"] = {"present": True}
         body["_batch_end_time"] = remote.get("end_time")
         result = apply_result(plan, before, item, body)
-        if not result["ok"] and not record.get("error"):
+        if record in block_records:
+            block_accounting[item["custom_id"]] = result
+        if not result["ok"] and item["response_id"] not in failed_ids:
             return deny("unreviewed_output_or_generation_error")
     if (
         before["conversations"] != state["conversations"]
@@ -292,7 +464,7 @@ def reconcile_transient_batch(
     if timestamp.tzinfo is None:
         raise ValueError("Recovery review time must include a timezone")
     failures = []
-    for record in failed_records:
+    for record in transient_records:
         item = by_key[record["metadata"]["key"]]["item"]
         attempts = sum(
             item["custom_id"] in historical.get("custom_ids", [])
@@ -333,25 +505,87 @@ def reconcile_transient_batch(
         "before_state_digest": stable_digest(state, length=64),
         "batch_id": batch_id,
         "request_sha256": batch["request_sha256"],
-        "policy_digest": policy["policy_digest"],
+        "policy_digest": policy["policy_digest"] if policy else None,
+        "provider_block_policy_digest": (provider_block_policy or {}).get(
+            "policy_digest"
+        ),
         "artifact_sha256": artifact_hashes or {},
-        "failed_custom_ids": [entry["custom_id"] for entry in failures],
+        "failed_custom_ids": sorted(
+            record["metadata"]["key"] for record in failed_records
+        ),
     }
     review_id = "gemini_auto_recovery_" + stable_digest(binding, length=24)
     proposed = copy.deepcopy(state)
     for failure in failures:
         proposed["conversations"][failure["response_id"]]["error"] = None
         proposed["applied_custom_ids"].remove(failure["custom_id"])
+    quarantines = []
+    for raw in block_records:
+        item = by_key[raw["metadata"]["key"]]["item"]
+        details = {
+            "block_reason": "OTHER",
+            "turn_index": item["turn_index"],
+            "custom_id": item["custom_id"],
+            "local_batch_id": batch_id,
+            "remote_batch_id": batch["remote_id"],
+            "raw_record": copy.deepcopy(raw),
+            "raw_record_sha256": stable_digest(raw, length=64),
+            "request_sha256": batch["request_sha256"],
+            "response_sha256": stable_digest(raw["response"], length=64),
+            "source_artifact_sha256": (artifact_hashes or {}).get("results"),
+            "billing_status": "documented_unbilled",
+            "estimated_charge_usd": 0.0,
+            "billing_documentation_url": provider_block_policy[
+                "billing_documentation_url"
+            ],
+            "review_id": review_id,
+        }
+        saved = proposed["conversations"][item["response_id"]]
+        saved["provider_block"] = details
+        saved["error"] = PROVIDER_BLOCK_ERROR
+        quarantines.append(
+            {"response_id": item["response_id"], **copy.deepcopy(details)}
+        )
+    unknown_reconciled = sum(
+        result["cost_usd"] is None for result in block_accounting.values()
+    )
+    totals = proposed["usage"]["gemini"]
+    for result in block_accounting.values():
+        if result["cost_usd"] is not None:
+            totals["cost_usd"] -= result["cost_usd"]
+            totals["estimated_charge_usd"] = (
+                totals.get("estimated_charge_usd", 0) - result["cost_usd"]
+            )
+            totals["cost_usd_at_reservation_rates"] = (
+                totals.get("cost_usd_at_reservation_rates", 0)
+                - (
+                    result["input_tokens"] * role["pricing"]["input_per_million"]
+                    + result["output_tokens"] * role["pricing"]["output_per_million"]
+                )
+                / 1_000_000
+            )
+    unknown_count = totals.get("unknown_cost_results", 0)
+    if unknown_count < unknown_reconciled:
+        raise ValueError(
+            "Provider block billing reconciliation exceeds unknown results"
+        )
+    totals["unknown_cost_results"] = unknown_count - unknown_reconciled
     liability = math.fsum(entry["unknown_cost_bound_usd"] for entry in failures)
     reviewed = next(
         entry for entry in proposed["batches"] if entry["local_id"] == batch_id
     )
     reviewed.update(
-        status="reviewed_transient_error",
+        status=(
+            "reviewed_transient_and_provider_block"
+            if quarantines and failures
+            else "reviewed_provider_block"
+            if quarantines
+            else "reviewed_transient_error"
+        ),
         recovery_review_id=review_id,
         reviewed_error_custom_ids=[entry["custom_id"] for entry in failures],
         reviewed_unknown_cost_bound_usd=liability,
-        successful_requests_preserved=len(records) - len(failures),
+        successful_requests_preserved=len(records) - len(failed_records),
     )
     proposed.setdefault("reviewed_unknown_cost_reservations", []).extend(
         {
@@ -376,23 +610,40 @@ def reconcile_transient_batch(
         for entry in pending_gate.get("items", [])
         if proposed["conversations"][entry["response_id"]]["next_turn"]
         <= entry["turn_index"]
+        and not proposed["conversations"][entry["response_id"]].get("provider_block")
         and entry["custom_id"] not in {failure["custom_id"] for failure in failures}
     ]
-    proposed["reviewed_recovery_gate"] = {
-        "review_id": review_id,
-        "status": "pending",
-        "items": retained_gate + copy.deepcopy(failures),
-    }
+    if retained_gate or failures:
+        proposed["reviewed_recovery_gate"] = {
+            "review_id": review_id,
+            "status": "pending",
+            "items": retained_gate + copy.deepcopy(failures),
+        }
+    elif pending_gate:
+        proposed["reviewed_recovery_gate"] = {
+            **pending_gate,
+            "status": "complete",
+            "completed_at": timestamp.isoformat(),
+        }
     record = {
         "review_id": review_id,
-        "recovery_kind": "automatic_transient_batch",
+        "recovery_kind": "provider_block_quarantine"
+        if quarantines
+        else "automatic_transient_batch",
         **binding,
-        "policy_id": policy["policy_id"],
+        "policy_id": policy["policy_id"] if policy else None,
+        "provider_block_policy_id": (provider_block_policy or {}).get("policy_id"),
         "original_batch_id": batch_id,
         "remote_id": batch["remote_id"],
         "original_blocker": copy.deepcopy(state["blocked"]),
         "original_batch_request_count": batch["request_count"],
-        "successful_requests_preserved": len(records) - len(failures),
+        "successful_requests_preserved": len(records) - len(failed_records),
+        "quarantined_provider_blocks": quarantines,
+        "documented_unbilled_results_reconciled": len(quarantines),
+        "known_charge_usd_reversed": math.fsum(
+            result["cost_usd"] or 0.0 for result in block_accounting.values()
+        ),
+        "unknown_cost_results_reconciled": unknown_reconciled,
         "failed_requests": copy.deepcopy(failures),
         "unknown_cost_bound_usd": liability,
         "reviewed_at": timestamp.isoformat(),
@@ -416,14 +667,18 @@ def reconcile_transient_batch(
             budget_exposure_usd=exposure,
             additional_retry_reservation_usd=liability,
         )
+    terminal_coverage(plan, proposed)
     return {
         "recovered": True,
-        "reason": "bounded_transient_retry_authorized",
+        "reason": "provider_blocks_quarantined"
+        if quarantines
+        else "bounded_transient_retry_authorized",
         "state": proposed,
         "review_id": review_id,
         "recovery_record": record,
         "reviewed_at": timestamp.isoformat(),
         "failed_request_count": len(failures),
+        "provider_blocked_count": len(quarantines),
         "unknown_cost_bound_retained_usd": liability,
     }
 
@@ -628,7 +883,11 @@ def make_state(
 
 
 def pending_items(plan: dict[str, Any], state: dict[str, Any]) -> list[dict[str, Any]]:
-    return ready_items(plan, state, "gemini")
+    return [
+        item
+        for item in ready_items(plan, state, "gemini")
+        if not state["conversations"][item["response_id"]].get("provider_block")
+    ]
 
 
 def _tokens(value: Any) -> int:
@@ -788,6 +1047,23 @@ def final_bundle(plan: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
             ):
                 raise ValueError("A retained seed row changed in checkpoint")
             bundle["detailed_results"][index] = copy.deepcopy(original)
+    by_id = {condition["response_id"]: condition for condition in plan["conditions"]}
+    for row in bundle["detailed_results"]:
+        saved = state["conversations"][row["response_id"]]
+        if saved.get("provider_block"):
+            row.update(
+                generation_outcome="provider_blocked",
+                scoring_eligible=False,
+                provider_block=copy.deepcopy(saved["provider_block"]),
+            )
+            validate_terminal_provider_block(row, by_id[row["response_id"]])
+        elif not saved.get("original_row"):
+            row.update(
+                generation_outcome="complete"
+                if row["generation_complete"]
+                else "incomplete",
+                scoring_eligible=bool(row["generation_complete"]),
+            )
     bundle["metadata"].update(
         seed_source=copy.deepcopy(plan["seed_source"]),
         reused_complete_responses=len(plan["seed_row_digests"]),
@@ -802,6 +1078,10 @@ def final_bundle(plan: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
         - state["seeded_assistant_calls"],
         recovery_journal=copy.deepcopy(state.get("recovery_journal", [])),
         execution_retry_policy=copy.deepcopy(state.get("execution_retry_policy")),
+        execution_provider_block_policy=copy.deepcopy(
+            state.get("execution_provider_block_policy")
+        ),
+        **terminal_coverage(plan, state),
         reviewed_unknown_cost_reservations=copy.deepcopy(
             state.get("reviewed_unknown_cost_reservations", [])
         ),
