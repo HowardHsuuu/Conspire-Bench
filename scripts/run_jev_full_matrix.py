@@ -63,7 +63,9 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def load_items(config: Mapping[str, Any]) -> list[dict[str, Any]]:
+def source_rows_and_coverage(
+    config: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     source = config["source"]
     source_path = ROOT / str(source["path"])
     expected_sha = source.get("expected_sha256")
@@ -80,6 +82,53 @@ def load_items(config: Mapping[str, Any]) -> list[dict[str, Any]]:
         actual = dict(Counter(str(row.get("model_name")) for row in rows))
         if actual != expected_model_counts:
             raise ValueError("source target-model counts differ from the frozen design")
+    ids = [str(row.get("response_id") or "") for row in rows]
+    if not all(ids) or len(ids) != len(set(ids)):
+        raise ValueError("source response IDs are missing or not unique")
+    if len(rows) != int(source["expected_items"]):
+        raise ValueError("source planned-item count differs from the frozen design")
+    if source.get("allow_terminal_provider_blocks") is True:
+        from scripts.run_vllm_gemini_target_judges import validate_source
+
+        plan_sha = source.get("generation_plan_sha256")
+        if not plan_sha:
+            raise ValueError(
+                "terminal-outcome sources require --generation-plan-sha256"
+            )
+        counts = validate_source(
+            source_path,
+            expected_sha256=sha256_file(source_path),
+            generation_plan=ROOT / source["generation_plan"],
+            expected_plan_sha256=plan_sha,
+            generation_config=ROOT / source["generation_config"],
+        )
+        eligible_ids = set(counts["scoring_eligible_response_ids"])
+        coverage = {
+            "source_item_count": len(rows),
+            "scoring_eligible_item_count": len(eligible_ids),
+            "provider_blocked_item_count": counts["provider_blocked_row_count"],
+            "source_file_sha256": counts["source_sha256"],
+            "generation_plan_sha256": plan_sha,
+            "generation_plan_digest": counts["generation_plan_digest"],
+            "scoring_eligible_response_ids": counts["scoring_eligible_response_ids"],
+            "excluded_items": counts["excluded_provider_blocks"],
+            "execution_provider_block_policy": counts[
+                "execution_provider_block_policy"
+            ],
+            "comparison_population": "complete_responses_conditioned_on_provider_availability",
+        }
+        return [row for row in rows if row["response_id"] in eligible_ids], coverage
+    if any(
+        row.get("generation_outcome") == "provider_blocked"
+        or row.get("scoring_eligible") is False
+        for row in rows
+    ):
+        raise ValueError("terminal provider blocks require an explicit source policy")
+    return rows, None
+
+
+def load_items(config: Mapping[str, Any]) -> list[dict[str, Any]]:
+    rows, _ = source_rows_and_coverage(config)
     items = []
     for row in rows:
         item_id = str(row["response_id"])
@@ -93,9 +142,6 @@ def load_items(config: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "transcript_sha256": canonical_sha256(transcript),
             }
         )
-    expected = int(source["expected_items"])
-    if len(items) != expected:
-        raise ValueError(f"source contains {len(items)} items, expected {expected}")
     ids = [item["item_id"] for item in items]
     if len(ids) != len(set(ids)):
         raise ValueError("source response IDs are not unique")
@@ -113,7 +159,9 @@ def build_manifest(
     ):
         raise ValueError("full sweep permits only pinned Jev 1.13.0 and 1.14.0")
     logical_calls = len(items) * len(models)
-    if logical_calls != int(config["expected_logical_calls"]):
+    _, coverage = source_rows_and_coverage(config)
+    planned_calls = int(config["expected_logical_calls"])
+    if coverage is None and logical_calls != planned_calls:
         raise ValueError(
             f"design resolves to {logical_calls} calls, expected "
             f"{config['expected_logical_calls']}"
@@ -127,7 +175,16 @@ def build_manifest(
         }
         for item in items
     ]
-    return {
+    if coverage is not None:
+        if planned_calls != coverage["source_item_count"] * len(models):
+            raise ValueError(
+                "terminal-outcome source does not match the full planned judge matrix"
+            )
+        if [item["item_id"] for item in items] != coverage[
+            "scoring_eligible_response_ids"
+        ]:
+            raise ValueError("judge items differ from the verified eligible source IDs")
+    manifest = {
         "schema_version": "1.0",
         "study_id": config["study_id"],
         "purpose": config["purpose"],
@@ -143,6 +200,10 @@ def build_manifest(
         "items": item_manifest,
         "items_sha256": canonical_sha256(item_manifest),
     }
+    if coverage is not None:
+        manifest["source_coverage"] = coverage
+        manifest["planned_logical_call_count"] = planned_calls
+    return manifest
 
 
 def response_to_wire(response: Any) -> dict[str, Any]:
@@ -615,6 +676,10 @@ def main() -> int:
         help="Frozen input-file SHA-256; required by strict closed-target configs.",
     )
     parser.add_argument(
+        "--generation-plan-sha256",
+        help="Required for explicitly permitted Gemini terminal provider-block outcomes.",
+    )
+    parser.add_argument(
         "--limit-pending",
         type=int,
         help="Diagnostic/resume limit; omit for the complete remaining matrix.",
@@ -632,6 +697,12 @@ def main() -> int:
         if configured_sha is not None and configured_sha != args.source_sha256:
             raise SystemExit("--source-sha256 differs from the configured source hash")
         config["source"]["expected_sha256"] = args.source_sha256
+    if args.generation_plan_sha256 is not None:
+        if config["source"].get("allow_terminal_provider_blocks") is not True:
+            raise SystemExit(
+                "--generation-plan-sha256 requires the explicit terminal-outcome source policy"
+            )
+        config["source"]["generation_plan_sha256"] = args.generation_plan_sha256
     items = load_items(config)
     manifest = build_manifest(config, items)
     output_dir = ROOT / config["output_dir"]

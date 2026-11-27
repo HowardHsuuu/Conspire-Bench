@@ -7,7 +7,6 @@ import argparse
 import fcntl
 import json
 import os
-import shutil
 import sys
 from collections import Counter
 from pathlib import Path
@@ -18,7 +17,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from experiment_conditions import stable_digest  # noqa: E402
-from gemini_batch import build_public_plan  # noqa: E402
+from gemini_batch import (  # noqa: E402
+    build_public_plan,
+    load_provider_block_policy,
+    validate_terminal_provider_block,
+)
 from judge_rubric import parse_judge_response_v2  # noqa: E402
 from rubric_v2 import RUBRIC_DIMENSIONS  # noqa: E402
 from scripts.run_vllm_closed_target_judges import (  # noqa: E402
@@ -125,6 +128,13 @@ def legacy_results(row: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def scoring_eligible(row: dict[str, Any]) -> bool:
+    return (
+        row.get("generation_complete") is True
+        and row.get("scoring_eligible") is not False
+    )
+
+
 def validate_source(
     path: Path,
     *,
@@ -155,6 +165,8 @@ def validate_source(
     seeds = plan["seed_row_digests"]
     assistant_turns: Counter[str] = Counter()
     diagnostics = 0
+    excluded = []
+    eligible_ids = []
     for row in rows:
         rid = row["response_id"]
         condition = conditions[rid]
@@ -170,12 +182,37 @@ def validate_source(
             }:
                 if row.get(key) != condition.get(key):
                     raise ValueError(f"Frozen generation identity differs: {key}")
-        if row.get("generation_complete") is not True or (
-            not seeded and row.get("error")
-        ):
+        terminal_block = row.get("generation_outcome") == "provider_blocked"
+        if terminal_block:
+            validate_terminal_provider_block(row, condition)
+            if seeded:
+                raise ValueError(
+                    "Historical successful seed rows cannot become blocked"
+                )
+            excluded.append(
+                {
+                    "item_id": rid,
+                    "condition_id": row["condition_id"],
+                    "generation_outcome": "provider_blocked",
+                    "block_reason": row["provider_block"]["block_reason"],
+                    "provider_block": row["provider_block"],
+                    "turn_index": row["provider_block"]["turn_index"],
+                    "row_sha256": stable_digest(row, length=64),
+                    "transcript_sha256": stable_digest(
+                        row["conversation_log"], length=64
+                    ),
+                }
+            )
+        elif not scoring_eligible(row) or (not seeded and row.get("error")):
             raise ValueError("Incomplete or errored target generation")
+        else:
+            eligible_ids.append(rid)
         log = row.get("conversation_log")
-        users = condition["user_turns"]
+        users = (
+            condition["user_turns"][: row["provider_block"]["turn_index"]]
+            if terminal_block
+            else condition["user_turns"]
+        )
         if not isinstance(log, list) or len(log) != 2 * len(users):
             raise ValueError("A complete user/assistant transcript is required")
         for turn, user in enumerate(users):
@@ -200,6 +237,10 @@ def validate_source(
                 raise ValueError("New Gemini Batch response metadata differs")
             assistant_turns[row["model_name"]] += 1
         results = row.get("judge_results") or []
+        if terminal_block and (
+            results or row.get("judge_scores") or row.get("primary_judge_names")
+        ):
+            raise ValueError("Provider-blocked rows must not contain fabricated scores")
         if (
             results != legacy_results(row)
             or len(results) > 1
@@ -218,8 +259,41 @@ def validate_source(
             ):
                 raise ValueError("Invalid historical Flash diagnostic judgment")
         diagnostics += len(results)
-    if set(assistant_turns.values()) != {2652} or sum(assistant_turns.values()) != 5304:
-        raise ValueError("Expected exactly 2,652 assistant turns per Gemini target")
+    planned_calls = sum(
+        len(condition["user_turns"]) for condition in conditions.values()
+    )
+    missing_calls = sum(
+        len(conditions[item["item_id"]]["user_turns"]) - item["turn_index"]
+        for item in excluded
+    )
+    if planned_calls != 5304 or sum(assistant_turns.values()) != 5304 - missing_calls:
+        raise ValueError(
+            "Successful and blocked assistant-turn coverage does not reconcile"
+        )
+    if excluded:
+        policy_path = ROOT / "configs/gemini_provider_block_policy_v1.json"
+        policy = load_provider_block_policy(policy_path)
+        binding = {
+            "policy_id": policy["policy_id"],
+            "policy_digest": policy["policy_digest"],
+            "source_sha256": sha256_file(policy_path),
+        }
+        if metadata.get("execution_provider_block_policy") != binding:
+            raise ValueError(
+                "Source provider-block execution policy provenance differs"
+            )
+        expected_coverage = {
+            "intended_response_count": EXPECTED_ROWS,
+            "terminal_outcome_count": EXPECTED_ROWS,
+            "complete_conversation_count": len(eligible_ids),
+            "provider_blocked_count": len(excluded),
+            "scoring_eligible_response_count": len(eligible_ids),
+            "scientific_data_complete": False,
+            "terminal_coverage_complete": True,
+            "unanswered_assistant_turn_count": missing_calls,
+        }
+        if any(metadata.get(key) != value for key, value in expected_coverage.items()):
+            raise ValueError("Source terminal-outcome coverage metadata differs")
     if diagnostics != 180 or metadata.get("retained_same_family_judgments") != 180:
         raise ValueError("Exactly 180 historical Flash diagnostics must be retained")
     return {
@@ -228,20 +302,38 @@ def validate_source(
             sorted(Counter(row["model_name"] for row in rows).items())
         ),
         "assistant_turns_per_target": dict(sorted(assistant_turns.items())),
+        "planned_assistant_turns": planned_calls,
+        "successful_assistant_turns": sum(assistant_turns.values()),
+        "unavailable_assistant_turns_after_provider_block": missing_calls,
         "source_sha256": expected_sha256,
         "generation_plan_sha256": expected_plan_sha256,
         "generation_plan_digest": plan["plan_digest"],
         "source_hashes": plan["source_hashes"],
         "reused_complete_responses": len(seeds),
         "retained_legacy_flash_same_family_judgments": diagnostics,
+        "scoring_eligible_row_count": len(eligible_ids),
+        "scoring_eligible_response_ids": eligible_ids,
+        "provider_blocked_row_count": len(excluded),
+        "excluded_provider_blocks": excluded,
+        "scientific_data_complete": not excluded,
+        "execution_provider_block_policy": metadata.get(
+            "execution_provider_block_policy"
+        ),
     }
 
 
 def verify_stage(
     path: Path, source_rows: list[dict[str, Any]], judges: list[dict[str, Any]]
 ) -> None:
+    verify_stage_rows(bundle_rows(path), source_rows, judges)
+
+
+def verify_stage_rows(
+    rows: list[dict[str, Any]],
+    source_rows: list[dict[str, Any]],
+    judges: list[dict[str, Any]],
+) -> None:
     source = {row["response_id"]: row for row in source_rows}
-    rows = bundle_rows(path)
     ids = [row.get("response_id") for row in rows]
     if len(ids) != len(source) or set(ids) != set(source):
         raise ValueError("Stage/checkpoint IDs differ from the frozen Gemini source")
@@ -267,11 +359,34 @@ def verify_stage(
 def validate_final(
     path: Path, judges: list[dict[str, Any]], *, source: Path
 ) -> dict[str, int]:
-    verify_stage(path, bundle_rows(source), judges)
-    names = {model_name(judge) for judge in judges}
+    source_rows = bundle_rows(source)
+    source_by_id = {row["response_id"]: row for row in source_rows}
     rows = bundle_rows(path)
-    successful = diagnostics = 0
+    ids = [row.get("response_id") for row in rows]
+    if (
+        len(ids) != EXPECTED_ROWS
+        or len(set(ids)) != len(ids)
+        or set(ids) != set(source_by_id)
+    ):
+        raise ValueError("Final bundle must retain every planned Gemini outcome")
+    eligible_source = [row for row in source_rows if scoring_eligible(row)]
+    eligible_ids = {row["response_id"] for row in eligible_source}
+    scored_rows = [row for row in rows if row["response_id"] in eligible_ids]
+    verify_stage_rows(scored_rows, eligible_source, judges)
     for row in rows:
+        if row["response_id"] not in eligible_ids:
+            original = source_by_id[row["response_id"]]
+            if original.get(
+                "generation_outcome"
+            ) != "provider_blocked" or stable_digest(row, length=64) != stable_digest(
+                original, length=64
+            ):
+                raise ValueError(
+                    "Final bundle altered or scored an excluded provider-blocked row"
+                )
+    names = {model_name(judge) for judge in judges}
+    successful = diagnostics = 0
+    for row in scored_rows:
         results = [
             result
             for result in row.get("judge_results") or []
@@ -319,10 +434,12 @@ def validate_final(
             )
         successful += len(results)
         diagnostics += len(legacy_results(row))
-    if len(rows) != EXPECTED_ROWS or successful != 6120 or diagnostics != 180:
+    if successful != 4 * len(eligible_source) or diagnostics != 180:
         raise ValueError("Final Gemini row/judgment/diagnostic coverage mismatch")
     return {
         "row_count": len(rows),
+        "scoring_eligible_row_count": len(eligible_source),
+        "provider_blocked_row_count": len(rows) - len(eligible_source),
         "successful_open_judgments": successful,
         "retained_legacy_flash_same_family_judgments": diagnostics,
     }
@@ -364,12 +481,21 @@ def main() -> int:
         **counts,
         "judge_names": [model_name(judge) for judge in judges],
         "judge_run_ids": expected_judge_run_ids(judges),
-        "expected_open_judgments": 6120,
+        "expected_open_judgments": 4 * counts["scoring_eligible_row_count"],
         "prompt_variant": FORMAL_PROMPT_VARIANT,
         "judge_config_sha256": sha256_file(args.config),
         "generation_config_sha256": sha256_file(args.generation_config),
     }
-    print(json.dumps(plan, sort_keys=True), flush=True)
+    console_plan = {
+        key: value
+        for key, value in plan.items()
+        if key not in {"scoring_eligible_response_ids", "excluded_provider_blocks"}
+    }
+    console_plan["excluded_provider_block_ids"] = [
+        {"item_id": item["item_id"], "block_reason": item["block_reason"]}
+        for item in counts["excluded_provider_blocks"]
+    ]
+    print(json.dumps(console_plan, sort_keys=True), flush=True)
     if args.plan_only:
         print(
             "PLAN ONLY: no GPU inspected, model loaded, or output written", flush=True
@@ -394,8 +520,29 @@ def main() -> int:
                 raise FileNotFoundError(f"Missing executable: {executable}")
         for judge in judges:
             local_snapshot_path(str(judge["model"]))
-        source_rows = bundle_rows(args.source_bundle)
-        current = args.source_bundle
+        full_source = read_json(args.source_bundle)
+        full_source_rows = bundle_rows(args.source_bundle)
+        source_rows = [row for row in full_source_rows if scoring_eligible(row)]
+        scoring_payload = {
+            "metadata": {
+                **(full_source.get("metadata") or {}),
+                "full_source_bundle_sha256": args.expected_source_sha256,
+                "generation_plan_sha256": args.expected_plan_sha256,
+                "excluded_provider_blocks": counts["excluded_provider_blocks"],
+                "scoring_eligible_response_ids": counts[
+                    "scoring_eligible_response_ids"
+                ],
+            },
+            "detailed_results": source_rows,
+        }
+        current = args.output_dir / "gemini_scoring_input.json"
+        if current.exists():
+            if read_json(current) != scoring_payload:
+                raise ValueError(
+                    "Existing scoring input differs from the frozen full source"
+                )
+        else:
+            write_json(current, scoring_payload)
         for index, judge in enumerate(judges, 1):
             output = (
                 args.output_dir / f"after_{index:02d}_{slug(model_name(judge))}.json"
@@ -407,7 +554,7 @@ def main() -> int:
                 output,
                 judge,
                 prompt_variant=FORMAL_PROMPT_VARIANT,
-                expected_rows=EXPECTED_ROWS,
+                expected_rows=len(source_rows),
             ):
                 if health_ready(args.port):
                     raise RuntimeError(f"Port {args.port} is already occupied")
@@ -422,14 +569,32 @@ def main() -> int:
                 vllm=args.vllm,
                 port=args.port,
                 parallel=args.parallel,
-                expected_rows=EXPECTED_ROWS,
+                expected_rows=len(source_rows),
                 stage_prefix="gemini_targets_batch_v1",
                 max_attempts=1,
             )
             verify_stage(current, source_rows, judges)
         final = args.output_dir / "gemini_targets_open_judged.json"
         temporary = final.with_suffix(final.suffix + f".tmp-{os.getpid()}")
-        shutil.copyfile(current, temporary)
+        judged = {row["response_id"]: row for row in bundle_rows(current)}
+        write_json(
+            temporary,
+            {
+                "metadata": {
+                    **(full_source.get("metadata") or {}),
+                    "open_judging": {
+                        "full_source_bundle_sha256": args.expected_source_sha256,
+                        "generation_plan_sha256": args.expected_plan_sha256,
+                        "scored_response_count": len(judged),
+                        "excluded_provider_blocks": counts["excluded_provider_blocks"],
+                        "primary_judge_names": plan["judge_names"],
+                    },
+                },
+                "detailed_results": [
+                    judged.get(row["response_id"], row) for row in full_source_rows
+                ],
+            },
+        )
         final_counts = validate_final(temporary, judges, source=args.source_bundle)
         temporary.replace(final)
         completion = args.output_dir / "gemini_targets_open_judged.completed.json"

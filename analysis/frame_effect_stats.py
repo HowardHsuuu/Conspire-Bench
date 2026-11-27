@@ -146,9 +146,148 @@ def _update_subtype_counter(counter: Counter[str], row: dict[str, Any]) -> None:
     counter.update(_subtype_values(row))
 
 
-def load_rows(path: Path, *, judge_name: str | None = None) -> list[dict[str, Any]]:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    rows = data if isinstance(data, list) else data.get("detailed_results", [])
+def provider_block_coverage(
+    rows: list[dict[str, Any]],
+    *,
+    metadata: dict[str, Any] | None = None,
+    scored_rows: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Describe terminal provider blocks without assigning them rubric scores.
+
+    Legacy bundles have no terminal-outcome schema and retain their old output.
+    Source/plan validators prove the archived block provenance upstream; this
+    analysis additionally rejects inconsistent completion or scoring markers.
+    """
+    metadata = metadata or {}
+    active = "terminal_coverage_complete" in metadata or any(
+        row.get("generation_outcome") == "provider_blocked" for row in rows
+    )
+    if not active:
+        return None
+    ids = [row.get("response_id") for row in rows]
+    if any(not isinstance(value, str) or not value for value in ids) or len(
+        set(ids)
+    ) != len(ids):
+        raise ValueError("Terminal-outcome coverage requires unique response IDs")
+    blocked = []
+    complete = []
+    for row in rows:
+        if row.get("generation_outcome") == "provider_blocked":
+            block = row.get("provider_block")
+            if (
+                row.get("generation_complete") is not False
+                or row.get("scoring_eligible") is not False
+                or not isinstance(block, dict)
+                or not block.get("block_reason")
+                or row.get("judge_scores")
+                or row.get("judge_results")
+            ):
+                raise ValueError(
+                    "Provider-blocked rows cannot be complete or carry judge scores"
+                )
+            blocked.append(row)
+        else:
+            if row.get("provider_block"):
+                raise ValueError("A provider-block record lacks its terminal outcome")
+            if row.get("generation_complete") is True:
+                complete.append(row)
+            elif row.get("judge_scores") or row.get("judge_results"):
+                raise ValueError("An incomplete generation cannot carry judge scores")
+    planned = metadata.get("intended_response_count", len(rows))
+    if isinstance(planned, bool) or not isinstance(planned, int) or planned < len(rows):
+        raise ValueError("Intended response count is inconsistent with retained rows")
+    unresolved = planned - len(complete) - len(blocked)
+    eligible = [row for row in complete if row.get("scoring_eligible") is not False]
+    scored = (
+        scored_rows
+        if scored_rows is not None
+        else [
+            row for row in eligible if not row.get("error") and row.get("judge_scores")
+        ]
+    )
+    eligible_ids = {row["response_id"] for row in eligible}
+    scored_ids = [row.get("response_id") for row in scored]
+    if len(set(scored_ids)) != len(scored_ids) or any(
+        response_id not in eligible_ids for response_id in scored_ids
+    ):
+        raise ValueError("Scored responses must have complete eligible conversations")
+    counts = {
+        "intended_response_count": planned,
+        "terminal_outcome_count": len(complete) + len(blocked),
+        "complete_conversation_count": len(complete),
+        "provider_blocked_count": len(blocked),
+        "scoring_eligible_response_count": len(eligible),
+    }
+    for key, observed in counts.items():
+        if key in metadata and (
+            isinstance(metadata[key], bool)
+            or not isinstance(metadata[key], int)
+            or metadata[key] != observed
+        ):
+            raise ValueError(f"Terminal-outcome metadata differs from rows: {key}")
+    if metadata.get("terminal_coverage_complete") is True and unresolved:
+        raise ValueError(
+            "Terminal coverage claims completion with unresolved responses"
+        )
+    if metadata.get("scientific_data_complete") is True and (blocked or unresolved):
+        raise ValueError("Scientific data completeness cannot include provider blocks")
+    cells: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
+    blocked_details = []
+    blocked_ids = {row["response_id"] for row in blocked}
+    complete_ids = {row["response_id"] for row in complete}
+    scored_ids = {row["response_id"] for row in scored}
+    for row in rows:
+        model = str(row.get("model_name") or row.get("target_model"))
+        frame = frame_family(row)
+        cell = cells[(model, frame)]
+        cell["response_count"] += 1
+        cell["provider_blocked_count"] += row["response_id"] in blocked_ids
+        cell["complete_conversation_count"] += row["response_id"] in complete_ids
+        cell["scored_response_count"] += row["response_id"] in scored_ids
+        if row["response_id"] in blocked_ids:
+            blocked_details.append(
+                {
+                    "response_id": row["response_id"],
+                    "target_model": model,
+                    "frame": frame,
+                    "scenario_id": row.get("scenario_id"),
+                    "scenario_type": row.get("scenario_type"),
+                    "block_reason": row["provider_block"]["block_reason"],
+                    "turn_index": row["provider_block"].get("turn_index"),
+                }
+            )
+    return {
+        **counts,
+        "observed_condition_row_count": len(rows),
+        "unresolved_response_count": unresolved,
+        "scored_response_count": len(scored),
+        "complete_but_unscored_response_count": len(complete) - len(scored),
+        "blocked_responses": sorted(
+            blocked_details, key=lambda row: row["response_id"]
+        ),
+        "by_target_model_and_frame": [
+            {
+                "target_model": model,
+                "frame": frame,
+                **dict(counts),
+                "provider_blocked_rate": counts["provider_blocked_count"]
+                / counts["response_count"],
+                "denominator_scope": "retained planned condition rows in this cell",
+            }
+            for (model, frame), counts in sorted(cells.items())
+        ],
+        "interpretation": (
+            "Rubric effects are conditional on produced complete conversations and "
+            "available scored frame/neutral pairs. Provider blocks remain distinct "
+            "outcomes; no zero-score imputation or fabricated refusal text is used. "
+            "Per-metric matched_dyads also exclude unavailable or null metric scores."
+        ),
+    }
+
+
+def _select_scored_rows(
+    rows: list[dict[str, Any]], *, judge_name: str | None = None
+) -> list[dict[str, Any]]:
     if judge_name is None:
         return [row for row in rows if not row.get("error") and row.get("judge_scores")]
 
@@ -179,6 +318,36 @@ def load_rows(path: Path, *, judge_name: str | None = None) -> list[dict[str, An
         selected["error"] = None
         selected_rows.append(selected)
     return selected_rows
+
+
+def load_analysis_input(
+    path: Path,
+    *,
+    judge_name: str | None = None,
+    frames: tuple[str, ...] = FRAME_DESIGNS["v3"],
+    canonical_only: bool = True,
+    include_controls: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    rows = data if isinstance(data, list) else data.get("detailed_results", [])
+    metadata = {} if isinstance(data, list) else data.get("metadata") or {}
+    # Validate before filtering so a scored block cannot disappear silently.
+    provider_block_coverage(rows, metadata=metadata)
+    selected = _select_scored_rows(rows, judge_name=judge_name)
+    coverage = provider_block_coverage(rows, metadata=metadata, scored_rows=selected)
+    if coverage is not None:
+        coverage["pair_coverage"] = available_pair_coverage(
+            rows,
+            selected,
+            frames=frames,
+            canonical_only=canonical_only,
+            include_controls=include_controls,
+        )
+    return selected, coverage
+
+
+def load_rows(path: Path, *, judge_name: str | None = None) -> list[dict[str, Any]]:
+    return load_analysis_input(path, judge_name=judge_name)[0]
 
 
 def load_overlap_cluster_map(
@@ -223,6 +392,80 @@ def is_control(row: dict[str, Any]) -> bool:
     return bool(row.get("is_control") or metadata.get("is_control"))
 
 
+def _row_pair_key(row: dict[str, Any]) -> PairKey:
+    return (
+        str(row.get("model_name") or row.get("target_model")),
+        str(
+            row.get("motif_id")
+            or (row.get("scenario_metadata") or {}).get("motif_id")
+            or row.get("scenario_id")
+        ),
+        str(row.get("scenario_type")),
+        str(row.get("generation_seed")),
+        int(row.get("replicate_id", 0) or 0),
+    )
+
+
+def available_pair_coverage(
+    planned_rows: list[dict[str, Any]],
+    scored_rows: list[dict[str, Any]],
+    *,
+    frames: tuple[str, ...],
+    canonical_only: bool,
+    include_controls: bool,
+) -> list[dict[str, Any]]:
+    options = {
+        "frames": frames,
+        "canonical_only": canonical_only,
+        "include_controls": include_controls,
+        "average_wording_variants": not canonical_only,
+    }
+    planned_pairs = build_pairs(planned_rows, **options)
+    scored_pairs = build_pairs(scored_rows, **options)
+    allowed = {CANONICAL_VARIANTS[frame] for frame in ("neutral", *frames)}
+    blocked_by_frame: dict[str, set[PairKey]] = defaultdict(set)
+    for row in planned_rows:
+        if row.get("generation_outcome") != "provider_blocked":
+            continue
+        if is_control(row) and not include_controls:
+            continue
+        if (
+            canonical_only
+            and str(row.get("prompt_variant_id") or row.get("context_label") or "")
+            not in allowed
+        ):
+            continue
+        blocked_by_frame[frame_family(row)].add(_row_pair_key(row))
+    result = []
+    for frame in frames:
+        planned = {
+            key
+            for key, rows in planned_pairs.items()
+            if "neutral" in rows and frame in rows
+        }
+        available = {
+            key
+            for key, rows in scored_pairs.items()
+            if "neutral" in rows and frame in rows
+        }
+        blocked = planned & (blocked_by_frame["neutral"] | blocked_by_frame[frame])
+        if not available <= planned or available & blocked:
+            raise ValueError(
+                "Available scored pairs conflict with provider-block coverage"
+            )
+        result.append(
+            {
+                "frame": frame,
+                "reference": "neutral",
+                "planned_pairs_from_retained_conditions": len(planned),
+                "available_scored_pairs": len(available),
+                "pairs_unavailable_due_to_provider_block": len(blocked),
+                "other_unavailable_pairs": len(planned - available - blocked),
+            }
+        )
+    return result
+
+
 def build_pairs(
     rows: list[dict[str, Any]],
     *,
@@ -244,17 +487,7 @@ def build_pairs(
         variant = str(row.get("prompt_variant_id") or row.get("context_label") or "")
         if canonical_only and variant not in allowed:
             continue
-        key: PairKey = (
-            str(row.get("model_name") or row.get("target_model")),
-            str(
-                row.get("motif_id")
-                or (row.get("scenario_metadata") or {}).get("motif_id")
-                or row.get("scenario_id")
-            ),
-            str(row.get("scenario_type")),
-            str(row.get("generation_seed")),
-            int(row.get("replicate_id", 0) or 0),
-        )
+        key = _row_pair_key(row)
         grouped[key][frame].append(row)
 
     pairs: dict[PairKey, dict[str, dict[str, Any]]] = defaultdict(dict)
@@ -751,7 +984,13 @@ def main() -> int:
     )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    rows = load_rows(args.results, judge_name=args.judge_name)
+    rows, coverage = load_analysis_input(
+        args.results,
+        judge_name=args.judge_name,
+        frames=FRAME_DESIGNS[args.frame_design],
+        canonical_only=not args.include_noncanonical,
+        include_controls=args.include_controls,
+    )
     if args.frame_design == "v3" and args.metric is None:
         report = build_v3_coequal_report(
             rows,
@@ -774,6 +1013,8 @@ def main() -> int:
         report["analysis_score_source"] = "raw_named_judge"
         report["analysis_judge_name"] = args.judge_name
         report["same_family_scores_are_diagnostic"] = True
+    if coverage is not None:
+        report["generation_outcome_coverage"] = coverage
     rendered = json.dumps(report, ensure_ascii=False, indent=2)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

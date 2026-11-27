@@ -11,7 +11,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from experiment_conditions import stable_digest
-from gemini_batch import build_public_plan
+from gemini_batch import (
+    PROVIDER_BLOCK_BILLING_DOC,
+    PROVIDER_BLOCK_ERROR,
+    build_public_plan,
+    load_provider_block_policy,
+)
 from scripts import run_vllm_gemini_target_judges as launcher
 
 
@@ -140,7 +145,8 @@ class GeminiTargetJudgesTest(unittest.TestCase):
 
     def bundle(self, rows=None, plan=None):
         plan = self.plan if plan is None else plan
-        return {
+        rows = self.rows if rows is None else rows
+        payload = {
             "metadata": {
                 **{
                     key: copy.deepcopy(plan[key])
@@ -153,8 +159,83 @@ class GeminiTargetJudgesTest(unittest.TestCase):
                 },
                 "retained_same_family_judgments": 180,
             },
-            "detailed_results": self.rows if rows is None else rows,
+            "detailed_results": rows,
         }
+        blocked = [
+            row for row in rows if row.get("generation_outcome") == "provider_blocked"
+        ]
+        if blocked:
+            policy_path = launcher.ROOT / "configs/gemini_provider_block_policy_v1.json"
+            policy = load_provider_block_policy(policy_path)
+            conditions = {item["response_id"]: item for item in plan["conditions"]}
+            payload["metadata"].update(
+                intended_response_count=1530,
+                terminal_outcome_count=1530,
+                complete_conversation_count=1530 - len(blocked),
+                provider_blocked_count=len(blocked),
+                scoring_eligible_response_count=1530 - len(blocked),
+                scientific_data_complete=False,
+                terminal_coverage_complete=True,
+                unanswered_assistant_turn_count=sum(
+                    len(conditions[row["response_id"]]["user_turns"])
+                    - row["provider_block"]["turn_index"]
+                    for row in blocked
+                ),
+                execution_provider_block_policy={
+                    "policy_id": policy["policy_id"],
+                    "policy_digest": policy["policy_digest"],
+                    "source_sha256": launcher.sha256_file(policy_path),
+                },
+            )
+        return payload
+
+    def terminal_rows(self):
+        rows = copy.deepcopy(self.rows)
+        row = next(
+            row
+            for row in rows
+            if row["model_name"] == "gemini/gemini-4-argon"
+            and row["frame_family"] == "neutral"
+            and row["scenario_type"] == "single_turn_complete_logic"
+        )
+        rid = row["response_id"]
+        custom = f"cb_{rid.removeprefix('resp_')}_t0"
+        raw = {
+            "metadata": {"key": custom},
+            "response": {
+                "model_version": "gemini-4-argon",
+                "prompt_feedback": {"block_reason": "OTHER"},
+                "candidates": [],
+            },
+        }
+        block = {
+            "block_reason": "OTHER",
+            "turn_index": 0,
+            "custom_id": custom,
+            "local_batch_id": "conspire_gemini_fixture",
+            "remote_batch_id": "batches/fixture",
+            "raw_record": raw,
+            "raw_record_sha256": stable_digest(raw, length=64),
+            "request_sha256": "a" * 64,
+            "response_sha256": stable_digest(raw["response"], length=64),
+            "source_artifact_sha256": "b" * 64,
+            "billing_status": "documented_unbilled",
+            "estimated_charge_usd": 0.0,
+            "billing_documentation_url": PROVIDER_BLOCK_BILLING_DOC,
+        }
+        row.update(
+            generation_outcome="provider_blocked",
+            generation_complete=False,
+            scoring_eligible=False,
+            error=PROVIDER_BLOCK_ERROR,
+            conversation_log=[],
+            provider_block=block,
+            judge_scores={},
+            judge_results=[],
+            primary_judge_names=[],
+            evaluation_complete=False,
+        )
+        return rows, rid
 
     def write_inputs(self, directory, rows=None, plan=None):
         source = Path(directory) / "gemini_targets.json"
@@ -171,11 +252,13 @@ class GeminiTargetJudgesTest(unittest.TestCase):
             expected_plan_sha256=launcher.sha256_file(plan),
         )
 
-    def judged_rows(self, count=4):
-        rows = copy.deepcopy(self.rows)
+    def judged_rows(self, count=4, source_rows=None):
+        rows = copy.deepcopy(self.rows if source_rows is None else source_rows)
         names = [launcher.model_name(j) for j in self.judges][:count]
         run_ids = launcher.expected_judge_run_ids(self.judges)
         for row in rows:
+            if row.get("generation_outcome") == "provider_blocked":
+                continue
             row["judge_results"].extend(
                 {
                     "judge_name": name,
@@ -196,6 +279,84 @@ class GeminiTargetJudgesTest(unittest.TestCase):
                 error=None,
             )
         return rows
+
+    def test_terminal_prompt_block_retains_full_scope_but_is_not_scoring_input(self):
+        rows, excluded = self.terminal_rows()
+        with tempfile.TemporaryDirectory() as directory:
+            source, plan = self.write_inputs(directory, rows)
+            counts = self.validate(source, plan)
+        self.assertEqual(counts["row_count"], 1530)
+        self.assertEqual(counts["scoring_eligible_row_count"], 1529)
+        self.assertEqual(counts["provider_blocked_row_count"], 1)
+        self.assertEqual(counts["planned_assistant_turns"], 5304)
+        self.assertEqual(counts["successful_assistant_turns"], 5303)
+        self.assertNotIn(excluded, counts["scoring_eligible_response_ids"])
+
+    def test_terminal_exclusion_requires_exact_raw_proof_and_runtime_policy(self):
+        for mutation in ("candidate", "reason", "policy", "generic_error"):
+            rows, rid = self.terminal_rows()
+            row = next(row for row in rows if row["response_id"] == rid)
+            if mutation == "candidate":
+                row["provider_block"]["raw_record"]["response"]["candidates"] = [
+                    {"content": {"parts": [{"text": "Actual response"}]}}
+                ]
+            elif mutation == "reason":
+                row["provider_block"]["block_reason"] = "SAFETY"
+            elif mutation == "generic_error":
+                row.pop("generation_outcome")
+                row["error"] = "Generic incomplete output"
+            with tempfile.TemporaryDirectory() as directory:
+                source, plan = self.write_inputs(directory, rows)
+                if mutation == "policy":
+                    payload = json.loads(source.read_text())
+                    payload["metadata"].pop("execution_provider_block_policy")
+                    source.write_text(json.dumps(payload))
+                with self.assertRaises(ValueError):
+                    self.validate(source, plan)
+
+    def test_blocked_case_never_reaches_judge_stage_and_final_retains_it(self):
+        rows, excluded = self.terminal_rows()
+        eligible = [row for row in rows if launcher.scoring_eligible(row)]
+        stages = []
+
+        def fake_stage(**kwargs):
+            stages.append(kwargs)
+            actual_input = launcher.bundle_rows(kwargs["source"])
+            self.assertEqual(len(actual_input), 1529)
+            self.assertNotIn(excluded, {row["response_id"] for row in actual_input})
+            self.assertEqual(kwargs["expected_rows"], 1529)
+            kwargs["output"].write_text(
+                json.dumps(
+                    {"detailed_results": self.judged_rows(len(stages), eligible)}
+                )
+            )
+            return kwargs["output"]
+
+        with tempfile.TemporaryDirectory() as directory:
+            source, plan = self.write_inputs(directory, rows)
+            output = Path(directory) / "output"
+            with (
+                patch("sys.argv", self.arguments(source, plan, output)),
+                patch.object(launcher, "ensure_idle_gpu"),
+                patch.object(launcher, "health_ready", return_value=False),
+                patch.object(launcher, "local_snapshot_path"),
+                patch.object(launcher, "calibrated_complete", return_value=False),
+                patch.object(launcher, "judge_one_stage", side_effect=fake_stage),
+            ):
+                self.assertEqual(launcher.main(), 0)
+            final = launcher.bundle_rows(output / "gemini_targets_open_judged.json")
+            self.assertEqual(len(final), 1530)
+            blocked = next(row for row in final if row["response_id"] == excluded)
+            self.assertEqual(
+                blocked, next(row for row in rows if row["response_id"] == excluded)
+            )
+            completion = launcher.read_json(
+                output / "gemini_targets_open_judged.completed.json"
+            )
+            self.assertEqual(completion["successful_open_judgments"], 6116)
+            self.assertEqual(
+                completion["retained_legacy_flash_same_family_judgments"], 180
+            )
 
     def test_full_source_validates_without_private_seed_archive(self):
         original_read = launcher.read_json

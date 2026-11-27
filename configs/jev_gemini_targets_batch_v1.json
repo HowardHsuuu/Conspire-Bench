@@ -10,6 +10,9 @@
     "source_id": "gemini_targets_batch_1530",
     "path": "results/gemini_targets_batch_v1_20261128/gemini_targets.json",
     "expected_items": 1530,
+    "allow_terminal_provider_blocks": true,
+    "generation_plan": "results/gemini_targets_batch_v1_20261128/plan.json",
+    "generation_config": "configs/gemini_targets_batch_v1.json",
     "require_source_sha256": true,
     "expected_model_counts": {
       "gemini/gemini-3.8-flash": 765,

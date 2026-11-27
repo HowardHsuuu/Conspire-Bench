@@ -27,6 +27,7 @@ from analysis.analyze_jev_full_matrix import (  # noqa: E402
     DEFAULT_RUN_DIR,
     SCORE_DIMENSIONS,
     read_json,
+    select_scoring_panel_rows,
     write_json,
 )
 from analysis.analyze_jev_pilot import pearson, spearman  # noqa: E402
@@ -427,7 +428,9 @@ def analyze(
     checkpoint_path = run_dir / "jev_full_matrix_results.jsonl"
     latest, checkpoint_lines = load_latest_records(checkpoint_path)
     panel_bundle = read_json(panel_path)
-    panel_rows = panel_bundle["detailed_results"]
+    panel_rows, source_coverage = select_scoring_panel_rows(
+        panel_bundle["detailed_results"], manifest
+    )
     models = list(manifest["models"])
     if len(models) != 2:
         raise ValueError("confidence analysis expects two pinned Jev versions")
@@ -487,6 +490,7 @@ def analyze(
     return {
         "schema_version": "1.0",
         "study_id": "jev_full_matrix_confidence_v1",
+        "source_coverage": source_coverage,
         "inputs": {
             "manifest_sha256": canonical_sha256(manifest),
             "results_jsonl_sha256": sha256_file(checkpoint_path),
