@@ -23,12 +23,14 @@ if str(ROOT) not in sys.path:
 from experiment_conditions import stable_digest  # noqa: E402
 from gemini_batch import (  # noqa: E402
     apply_result,
+    attempt_accounting,
     build_plan,
     final_bundle,
     flatten_messages,
     make_state,
     pending_items,
     read_json,
+    reviewed_unknown_cost_reservations,
     sha256_file,
     validate_state,
 )
@@ -90,6 +92,34 @@ def active_reservations(state: dict[str, Any]) -> float:
     )
 
 
+def budget_exposure(state: dict[str, Any]) -> float:
+    return (
+        float(state["usage"]["gemini"]["cost_usd"])
+        + active_reservations(state)
+        + reviewed_unknown_cost_reservations(state)
+    )
+
+
+def recovery_candidates(
+    state: dict[str, Any], candidates: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    gate = state.get("reviewed_recovery_gate")
+    if not gate or gate.get("status") == "complete":
+        return candidates
+    items = gate.get("items") or []
+    if gate.get("status") != "pending" or not items:
+        raise ValueError("Invalid reviewed recovery gate")
+    if all(
+        state["conversations"][item["response_id"]]["next_turn"] > item["turn_index"]
+        and not state["conversations"][item["response_id"]].get("error")
+        for item in items
+    ):
+        gate.update(status="complete", completed_at=now())
+        return candidates
+    keys = {item["custom_id"] for item in items}
+    return [item for item in candidates if item["custom_id"] in keys]
+
+
 def summarize(
     plan: dict[str, Any], state: dict[str, Any], cap: float
 ) -> dict[str, Any]:
@@ -127,6 +157,11 @@ def summarize(
             "cost_usd_at_reservation_rates", 0.0
         ),
         "pending_worst_case_usd": active_reservations(state),
+        "total_budget_exposure_usd": budget_exposure(state),
+        "scientific_data_complete": complete.total() == len(plan["conditions"])
+        and not errors,
+        "reviewed_recovery_gate": copy.deepcopy(state.get("reviewed_recovery_gate")),
+        **attempt_accounting(state),
         "blocked": state.get("blocked"),
         "first_formal_batch_verified": state.get("first_formal_batch_verified", False),
         "batches": [
@@ -514,11 +549,7 @@ def run(args: argparse.Namespace) -> int:
                             "local_id": batch["local_id"],
                             "at": now(),
                         }
-                    if (
-                        state["usage"]["gemini"]["cost_usd"]
-                        + active_reservations(state)
-                        > cap + 1e-8
-                    ):
+                    if budget_exposure(state) > cap + 1e-8:
                         state["blocked"] = {
                             "type": "budget_invariant_breach",
                             "at": now(),
@@ -554,6 +585,10 @@ def run(args: argparse.Namespace) -> int:
                     flush=True,
                 )
             pending = pending_items(plan, state)
+            previous_gate = copy.deepcopy(state.get("reviewed_recovery_gate"))
+            permitted = recovery_candidates(state, pending)
+            if previous_gate != state.get("reviewed_recovery_gate"):
+                save()
             if not pending and not any(
                 batch["status"] in ACTIVE for batch in state["batches"]
             ):
@@ -607,7 +642,9 @@ def run(args: argparse.Namespace) -> int:
                     if batch["status"] in ACTIVE
                     for key in batch["custom_ids"]
                 }
-                candidates = [item for item in pending if item["custom_id"] not in busy]
+                candidates = [
+                    item for item in permitted if item["custom_id"] not in busy
+                ]
                 if not state.get("first_formal_batch_verified"):
                     candidates = [
                         item
@@ -623,6 +660,7 @@ def run(args: argparse.Namespace) -> int:
                     cap
                     - state["usage"]["gemini"]["cost_usd"]
                     - active_reservations(state)
+                    - reviewed_unknown_cost_reservations(state)
                 )
                 chosen = []
                 reservation = 0.0
@@ -652,6 +690,13 @@ def run(args: argparse.Namespace) -> int:
                     json_bytes({"model": model, "requests": payload})
                 ).hexdigest()
                 identifier = "conspire_gemini_" + digest[:24]
+                recovery_review_id = None
+                gate = state.get("reviewed_recovery_gate")
+                if gate and gate.get("status") == "pending":
+                    recovery_review_id = gate["review_id"]
+                    identifier += "_r" + stable_digest(
+                        {"review_id": recovery_review_id}, length=12
+                    )
                 if any(batch["local_id"] == identifier for batch in state["batches"]):
                     raise ValueError(
                         "Refusing to duplicate a previously prepared paid payload"
@@ -668,14 +713,13 @@ def run(args: argparse.Namespace) -> int:
                     "reservation_usd": reservation,
                     "prepared_at": now(),
                 }
+                if recovery_review_id:
+                    batch["authorized_recovery_review_id"] = recovery_review_id
                 atomic_write(output / batch["payload_file"], payload)
                 atomic_write(output / batch["manifest_file"], chosen)
                 state["batches"].append(batch)
                 save()
-                if (
-                    state["usage"]["gemini"]["cost_usd"] + active_reservations(state)
-                    > cap + 1e-8
-                ):
+                if budget_exposure(state) > cap + 1e-8:
                     raise ValueError("Budget reservation exceeds authorized cap")
                 if (
                     submit_prepared_batch(batch, output, plan, state, transport, save)

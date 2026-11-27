@@ -23,6 +23,49 @@ ROOT = Path(__file__).resolve().parent
 EXPECTED_MODELS = {"gemini-3.8-flash", "gemini-4-argon"}
 
 
+def reviewed_unknown_cost_reservations(state: dict[str, Any]) -> float:
+    amounts = []
+    for entry in state.get("reviewed_unknown_cost_reservations", []):
+        amount = entry.get("amount_usd")
+        if (
+            isinstance(amount, bool)
+            or not isinstance(amount, (int, float))
+            or not math.isfinite(amount)
+            or amount < 0
+        ):
+            raise ValueError("Invalid reviewed unknown-cost reservation")
+        amounts.append(float(amount))
+    return math.fsum(amounts)
+
+
+def attempt_accounting(state: dict[str, Any]) -> dict[str, Any]:
+    liability = reviewed_unknown_cost_reservations(state)
+    return {
+        "physical_submitted_attempts": sum(
+            int(batch.get("request_count", 0))
+            for batch in state.get("batches", [])
+            if batch.get("remote_id")
+        ),
+        "historical_failed_attempts": sum(
+            int(batch.get("request_errors", 0)) for batch in state.get("batches", [])
+        ),
+        "reviewed_unknown_cost_bound_usd": liability,
+        "billing_fully_settled": not liability
+        and not state["usage"]["gemini"].get("unknown_cost_results", 0)
+        and not any(
+            batch.get("status")
+            in {
+                "prepared",
+                "creating",
+                "accepted",
+                "creation_unknown",
+                "accounting_unknown",
+            }
+            for batch in state.get("batches", [])
+        ),
+    }
+
+
 def path_for(value: str | Path) -> Path:
     path = Path(value)
     return path if path.is_absolute() else ROOT / path
@@ -424,5 +467,14 @@ def final_bundle(plan: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
         pricing_basis=plan["pricing_basis"],
         new_api_calls=len(state["applied_custom_ids"])
         - state["seeded_assistant_calls"],
+        new_successful_assistant_turns=sum(
+            saved["next_turn"] for saved in state["conversations"].values()
+        )
+        - state["seeded_assistant_calls"],
+        recovery_journal=copy.deepcopy(state.get("recovery_journal", [])),
+        reviewed_unknown_cost_reservations=copy.deepcopy(
+            state.get("reviewed_unknown_cost_reservations", [])
+        ),
+        **attempt_accounting(state),
     )
     return bundle
