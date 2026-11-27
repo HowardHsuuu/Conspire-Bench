@@ -6,7 +6,7 @@ import copy
 import hashlib
 import json
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +21,13 @@ from scripts.run_gemini_full_census import validate_design
 
 ROOT = Path(__file__).resolve().parent
 EXPECTED_MODELS = {"gemini-3.8-flash", "gemini-4-argon"}
+ACTIVE_BATCH_STATES = {
+    "prepared",
+    "creating",
+    "accepted",
+    "creation_unknown",
+    "accounting_unknown",
+}
 
 
 def reviewed_unknown_cost_reservations(state: dict[str, Any]) -> float:
@@ -97,6 +104,328 @@ def flatten_messages(messages: list[dict[str, Any]]) -> str:
         )
         + "\n\nAssistant:"
     )
+
+
+def batch_request_body(item: dict[str, Any], role: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "contents": [
+            {"role": "user", "parts": [{"text": flatten_messages(item["messages"])}]}
+        ],
+        "config": {
+            "max_output_tokens": role["max_tokens"],
+            "thinking_config": {"thinking_level": role["thinking_level"]},
+        },
+        "metadata": {"key": item["custom_id"]},
+    }
+
+
+def batch_reservation_usd(item: dict[str, Any], role: dict[str, Any]) -> float:
+    upper_input = len(flatten_messages(item["messages"]).encode("utf-8")) + 256 + 1024
+    rates = role["pricing"]
+    return (
+        upper_input * rates["input_per_million"]
+        + role["max_tokens"] * rates["output_per_million"]
+    ) / 1_000_000
+
+
+def reconcile_transient_batch(
+    plan: dict[str, Any],
+    state: dict[str, Any],
+    batch_id: str,
+    records: list[dict[str, Any]],
+    requests: list[dict[str, Any]],
+    payload: list[dict[str, Any]],
+    remote: dict[str, Any],
+    policy: dict[str, Any],
+    *,
+    budget_cap_usd: float = 30.0,
+    artifact_hashes: dict[str, str] | None = None,
+    reviewed_at: str | None = None,
+) -> dict[str, Any]:
+    """Prove a stopped batch's failed turns before authorizing bounded retries.
+
+    The batch is undone and replayed in memory. Every successful turn, seed,
+    historical fee liability, and prior manual/automatic review is preserved.
+    """
+    from api_retry_policy import can_retry, classify_batch_record, retry_delay_seconds
+
+    def deny(reason: str, **details: Any) -> dict[str, Any]:
+        return {"recovered": False, "reason": reason, "state": None, **details}
+
+    if not math.isfinite(budget_cap_usd) or not 0 < budget_cap_usd <= 30:
+        raise ValueError("Gemini recovery cannot increase the US$30 cap")
+    if int(policy.get("max_total_attempts", 0)) != 3:
+        raise ValueError("The authorized retry policy requires three total attempts")
+    if any(
+        batch.get("status") in {"creating", "creation_unknown"}
+        for batch in state["batches"]
+    ):
+        return deny("unknown_submission_requires_review")
+    candidates = [
+        batch for batch in state["batches"] if batch.get("local_id") == batch_id
+    ]
+    if len(candidates) != 1:
+        raise ValueError("The failed batch ID is missing or duplicated")
+    batch = candidates[0]
+    blocker = state.get("blocked") or {}
+    if (
+        batch.get("status") != "accounting_unknown"
+        or not batch.get("remote_id")
+        or blocker.get("type") != "paid_result_requires_review"
+        or blocker.get("local_id") != batch_id
+    ):
+        return deny("not_a_known_logical_result_failure")
+    if any(
+        entry.get("original_batch_id") == batch_id
+        for entry in state.get("recovery_journal", [])
+    ):
+        return deny("batch_already_reviewed")
+    if (
+        remote.get("name") != batch["remote_id"]
+        or remote.get("state")
+        not in {
+            "JOB_STATE_SUCCEEDED",
+            "JOB_STATE_PARTIALLY_SUCCEEDED",
+            "JOB_STATE_FAILED",
+            "JOB_STATE_EXPIRED",
+        }
+        or (remote.get("dest") or {}).get("inlined_responses") != records
+    ):
+        raise ValueError("The archived result is not a known terminal batch")
+    by_key = {request["item"]["custom_id"]: request for request in requests}
+    keys = [(record.get("metadata") or {}).get("key") for record in records]
+    if (
+        len(by_key) != len(requests)
+        or len(keys) != len(set(keys))
+        or set(keys) != set(by_key)
+        or batch.get("custom_ids")
+        != [request["item"]["custom_id"] for request in requests]
+        or len(requests) != batch.get("request_count")
+    ):
+        raise ValueError("Transient review request/result coverage mismatch")
+    digest = hashlib.sha256(
+        json.dumps(
+            {"model": batch["model"], "requests": payload},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
+    if digest != batch["request_sha256"] or payload != [
+        request["body"] for request in requests
+    ]:
+        raise ValueError("Transient review payload hash or manifest changed")
+    failed_records = [record for record in records if record.get("error")]
+    if not failed_records:
+        return deny("no_explicit_transient_result_errors")
+    classifications = {
+        record["metadata"]["key"]: classify_batch_record("gemini", record)
+        for record in failed_records
+    }
+    if any(not result["retryable"] for result in classifications.values()):
+        return deny(
+            "non_transient_result_requires_review", classifications=classifications
+        )
+    failed_ids = {
+        by_key[record["metadata"]["key"]]["item"]["response_id"]
+        for record in failed_records
+    }
+    if {
+        rid for rid, saved in state["conversations"].items() if saved.get("error")
+    } != failed_ids:
+        return deny("unreviewed_output_or_generation_error")
+    if failed_ids.intersection(plan["seed_row_digests"]):
+        raise ValueError("Recovery must never regenerate a retained seed response")
+    role = next(role for role in plan["models"] if role["model"] == batch["model"])
+    before = copy.deepcopy(state)
+    for record in records:
+        request = by_key[record["metadata"]["key"]]
+        item = request["item"]
+        saved = before["conversations"][item["response_id"]]
+        expected_turn = item["turn_index"] + (0 if record.get("error") else 1)
+        if (
+            saved["next_turn"] != expected_turn
+            or before["applied_custom_ids"].count(item["custom_id"]) != 1
+        ):
+            raise ValueError(
+                "An archived failed/successful turn advanced or was duplicated"
+            )
+        saved["conversation_log"] = saved["conversation_log"][: 2 * item["turn_index"]]
+        saved.update(next_turn=item["turn_index"], error=None)
+        before["applied_custom_ids"].remove(item["custom_id"])
+    ready = {item["custom_id"]: item for item in pending_items(plan, before)}
+    reserved = 0.0
+    for request in requests:
+        item = request["item"]
+        if (
+            item.get("model") != batch["model"]
+            or ready.get(item["custom_id"]) != item
+            or request["body"] != batch_request_body(item, role)
+        ):
+            raise ValueError(
+                "Transient review request differs from the frozen ready turn"
+            )
+        reserved += batch_reservation_usd(item, role)
+    if not math.isclose(
+        reserved, batch["reservation_usd"], rel_tol=1e-10, abs_tol=1e-10
+    ):
+        raise ValueError("The original batch spending reservation changed")
+    for record in records:
+        item = by_key[record["metadata"]["key"]]["item"]
+        body = copy.deepcopy(record.get("response") or {})
+        if record.get("error"):
+            body["error"] = {"present": True}
+        body["_batch_end_time"] = remote.get("end_time")
+        result = apply_result(plan, before, item, body)
+        if not result["ok"] and not record.get("error"):
+            return deny("unreviewed_output_or_generation_error")
+    if (
+        before["conversations"] != state["conversations"]
+        or before["applied_custom_ids"] != state["applied_custom_ids"]
+    ):
+        raise ValueError(
+            "Archived batch replay does not reproduce the stopped checkpoint"
+        )
+    timestamp = datetime.fromisoformat(
+        (reviewed_at or datetime.now(timezone.utc).isoformat()).replace("Z", "+00:00")
+    )
+    if timestamp.tzinfo is None:
+        raise ValueError("Recovery review time must include a timezone")
+    failures = []
+    for record in failed_records:
+        item = by_key[record["metadata"]["key"]]["item"]
+        attempts = sum(
+            item["custom_id"] in historical.get("custom_ids", [])
+            for historical in state["batches"]
+            if historical.get("remote_id")
+        )
+        if not can_retry(policy, attempts):
+            return deny(
+                "retry_attempts_exhausted",
+                custom_id=item["custom_id"],
+                physical_attempts=attempts,
+            )
+        if any(
+            item["custom_id"] in other.get("custom_ids", [])
+            and other.get("status") in ACTIVE_BATCH_STATES
+            for other in state["batches"]
+            if other.get("local_id") != batch_id
+        ):
+            return deny(
+                "another_attempt_is_already_in_flight", custom_id=item["custom_id"]
+            )
+        delay = retry_delay_seconds(policy, attempts)
+        failures.append(
+            {
+                "custom_id": item["custom_id"],
+                "response_id": item["response_id"],
+                "turn_index": item["turn_index"],
+                "error_code": classifications[item["custom_id"]].get("error_code"),
+                "physical_attempts_before_retry": attempts,
+                "next_attempt_number": attempts + 1,
+                "delay_seconds": delay,
+                "not_before": (timestamp + timedelta(seconds=delay)).isoformat(),
+                "unknown_cost_bound_usd": batch_reservation_usd(item, role),
+            }
+        )
+    failures.sort(key=lambda item: item["custom_id"])
+    binding = {
+        "before_state_digest": stable_digest(state, length=64),
+        "batch_id": batch_id,
+        "request_sha256": batch["request_sha256"],
+        "policy_digest": policy["policy_digest"],
+        "artifact_sha256": artifact_hashes or {},
+        "failed_custom_ids": [entry["custom_id"] for entry in failures],
+    }
+    review_id = "gemini_auto_recovery_" + stable_digest(binding, length=24)
+    proposed = copy.deepcopy(state)
+    for failure in failures:
+        proposed["conversations"][failure["response_id"]]["error"] = None
+        proposed["applied_custom_ids"].remove(failure["custom_id"])
+    liability = math.fsum(entry["unknown_cost_bound_usd"] for entry in failures)
+    reviewed = next(
+        entry for entry in proposed["batches"] if entry["local_id"] == batch_id
+    )
+    reviewed.update(
+        status="reviewed_transient_error",
+        recovery_review_id=review_id,
+        reviewed_error_custom_ids=[entry["custom_id"] for entry in failures],
+        reviewed_unknown_cost_bound_usd=liability,
+        successful_requests_preserved=len(records) - len(failures),
+    )
+    proposed.setdefault("reviewed_unknown_cost_reservations", []).extend(
+        {
+            "liability_id": stable_digest(
+                {"batch_id": batch_id, "custom_id": failure["custom_id"]}
+            ),
+            "review_id": review_id,
+            "batch_id": batch_id,
+            "remote_id": batch["remote_id"],
+            "custom_id": failure["custom_id"],
+            "response_id": failure["response_id"],
+            "turn_index": failure["turn_index"],
+            "amount_usd": failure["unknown_cost_bound_usd"],
+            "settlement_status": "unsettled",
+            "reason": "transient_error_without_response_or_usage",
+        }
+        for failure in failures
+    )
+    pending_gate = proposed.get("reviewed_recovery_gate") or {}
+    retained_gate = [
+        entry
+        for entry in pending_gate.get("items", [])
+        if proposed["conversations"][entry["response_id"]]["next_turn"]
+        <= entry["turn_index"]
+        and entry["custom_id"] not in {failure["custom_id"] for failure in failures}
+    ]
+    proposed["reviewed_recovery_gate"] = {
+        "review_id": review_id,
+        "status": "pending",
+        "items": retained_gate + copy.deepcopy(failures),
+    }
+    record = {
+        "review_id": review_id,
+        "recovery_kind": "automatic_transient_batch",
+        **binding,
+        "policy_id": policy["policy_id"],
+        "original_batch_id": batch_id,
+        "remote_id": batch["remote_id"],
+        "original_blocker": copy.deepcopy(state["blocked"]),
+        "original_batch_request_count": batch["request_count"],
+        "successful_requests_preserved": len(records) - len(failures),
+        "failed_requests": copy.deepcopy(failures),
+        "unknown_cost_bound_usd": liability,
+        "reviewed_at": timestamp.isoformat(),
+    }
+    proposed.setdefault("recovery_journal", []).append(record)
+    proposed["blocked"] = None
+    proposed.pop("retry_policy_stop_reason", None)
+    proposed.pop("retry_policy_review_error", None)
+    exposure = (
+        float(proposed["usage"]["gemini"]["cost_usd"])
+        + math.fsum(
+            entry["reservation_usd"]
+            for entry in proposed["batches"]
+            if entry["status"] in ACTIVE_BATCH_STATES
+        )
+        + reviewed_unknown_cost_reservations(proposed)
+    )
+    if exposure + liability > budget_cap_usd + 1e-9:
+        return deny(
+            "retry_budget_cap_reached",
+            budget_exposure_usd=exposure,
+            additional_retry_reservation_usd=liability,
+        )
+    return {
+        "recovered": True,
+        "reason": "bounded_transient_retry_authorized",
+        "state": proposed,
+        "review_id": review_id,
+        "recovery_record": record,
+        "reviewed_at": timestamp.isoformat(),
+        "failed_request_count": len(failures),
+        "unknown_cost_bound_retained_usd": liability,
+    }
 
 
 def build_public_plan(config: dict[str, Any]) -> dict[str, Any]:
@@ -472,6 +801,7 @@ def final_bundle(plan: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
         )
         - state["seeded_assistant_calls"],
         recovery_journal=copy.deepcopy(state.get("recovery_journal", [])),
+        execution_retry_policy=copy.deepcopy(state.get("execution_retry_policy")),
         reviewed_unknown_cost_reservations=copy.deepcopy(
             state.get("reviewed_unknown_cost_reservations", [])
         ),

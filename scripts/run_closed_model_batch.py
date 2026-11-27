@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Run the frozen canonical target census with resumable, cost-bounded Batch APIs.
 
-Paid POSTs have no automatic retries. Creation intent is committed before POST;
+Paid POSTs have no automatic retries. Completed logical failures may be retried
+only with an explicit bounded retry policy. Creation intent is committed before POST;
 uncertain submissions retain their reservation and stop instead of being repeated.
 Every initial validation request is part of the final study and is reused.
 """
@@ -9,15 +10,17 @@ Every initial validation request is part of the final study and is reused.
 from __future__ import annotations
 
 import argparse
+import copy
 import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import stat
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +35,7 @@ from closed_batch import (
     make_state,
     pending_items,
 )
+from experiment_conditions import stable_digest
 
 DEFAULT_CONFIG = ROOT / "configs/closed_targets_batch_v1.json"
 DEFAULT_OUTPUT = ROOT / "results/closed_targets_batch_v1_20261128"
@@ -131,6 +135,206 @@ def active_reservations(state: dict[str, Any]) -> float:
 
 def provider_cost(state: dict[str, Any], provider: str) -> float:
     return float(state["usage"][provider]["cost_usd"])
+
+
+def unreported_charge_reservations(state: dict[str, Any]) -> float:
+    values = [
+        entry["amount_usd"]
+        for entry in state.get("unreported_attempt_charge_reservations", [])
+    ]
+    if any(
+        isinstance(value, bool)
+        or not isinstance(value, (float, int))
+        or not math.isfinite(value)
+        or value < 0
+        for value in values
+    ):
+        raise ValueError("Invalid unreported attempt charge reservation")
+    return math.fsum(values)
+
+
+def budget_exposure(state: dict[str, Any], provider: str) -> float:
+    return (
+        provider_cost(state, provider)
+        + active_reservations(state)
+        + unreported_charge_reservations(state)
+    )
+
+
+def physical_attempts(state: dict[str, Any], custom_id: str) -> int:
+    return sum(
+        bool(batch.get("remote_id")) and custom_id in batch["custom_ids"]
+        for batch in state["batches"]
+    )
+
+
+def retry_candidates(
+    state: dict[str, Any], candidates: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    queue = state.get("automatic_retry_queue") or {}
+    if not queue:
+        return candidates
+    current_time = datetime.fromisoformat(now())
+    ready = []
+    for item in candidates:
+        entry = queue.get(item["custom_id"])
+        if not entry or entry["status"] != "waiting":
+            continue
+        if stable_digest(item, length=64) != entry["item_sha256"]:
+            raise ValueError("A retry would alter the original logical request")
+        if current_time >= datetime.fromisoformat(entry["not_before"]):
+            ready.append(item)
+    return ready
+
+
+def validate_paid_payload(
+    provider: str,
+    plan: dict[str, Any],
+    state: dict[str, Any],
+    batch: dict[str, Any],
+    requests: list[dict[str, Any]],
+    payload_path: Path,
+    role: dict[str, Any],
+) -> None:
+    payload = payload_path.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != batch["request_sha256"]:
+        raise ValueError("Paid Batch payload hash mismatch")
+    if [json.loads(line) for line in payload.decode().splitlines()] != payload_records(
+        provider, requests
+    ):
+        raise ValueError("Paid Batch manifest differs from its immutable payload")
+    ids = [record["item"]["custom_id"] for record in requests]
+    if (
+        len(ids) != len(set(ids))
+        or ids != batch["custom_ids"]
+        or len(ids) != batch["request_count"]
+    ):
+        raise ValueError("Paid Batch logical request coverage mismatch")
+    ready = {item["custom_id"]: item for item in pending_items(plan, state, provider)}
+    for record in requests:
+        item = record["item"]
+        if ready.get(item["custom_id"]) != item or record["body"] != request_body(
+            provider, role, item
+        ):
+            raise ValueError("Paid Batch input differs from the frozen ready turn")
+    reserved = sum(reservation_usd(record["item"], role) for record in requests)
+    if not math.isclose(reserved, batch["reservation_usd"], abs_tol=1e-10):
+        raise ValueError("Paid Batch budget reservation mismatch")
+
+
+def account_failed_attempt(
+    provider: str,
+    state: dict[str, Any],
+    item: dict[str, Any],
+    body: dict[str, Any] | None,
+    batch: dict[str, Any],
+    role: dict[str, Any],
+) -> None:
+    usage = (body or {}).get("usage") or {}
+    fields = ["input_tokens", "output_tokens"]
+    if provider == "anthropic":
+        fields += ["cache_creation_input_tokens", "cache_read_input_tokens"]
+    values = {field: usage.get(field, 0) for field in fields}
+    known = all(key in usage for key in ("input_tokens", "output_tokens")) and all(
+        isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        for value in values.values()
+    )
+    totals = state["usage"][provider]
+    if known:
+        input_tokens = sum(
+            value for key, value in values.items() if key != "output_tokens"
+        )
+        output_tokens = values["output_tokens"]
+        totals["input_tokens"] += input_tokens
+        totals["output_tokens"] += output_tokens
+        totals["cost_usd"] += (
+            input_tokens * role["pricing"]["input_per_million"]
+            + output_tokens * role["pricing"]["output_per_million"]
+        ) / 1_000_000
+        return
+    totals["unknown_cost_results"] = totals.get("unknown_cost_results", 0) + 1
+    state.setdefault("unreported_attempt_charge_reservations", []).append(
+        {
+            "batch_id": batch["local_id"],
+            "remote_id": batch["remote_id"],
+            "custom_id": item["custom_id"],
+            "amount_usd": reservation_usd(item, role),
+            "settlement_status": "unsettled",
+        }
+    )
+
+
+def apply_retry_aware_batch(
+    provider: str,
+    plan: dict[str, Any],
+    state: dict[str, Any],
+    batch_id: str,
+    rows: list[dict[str, Any]],
+    requests: list[dict[str, Any]],
+    role: dict[str, Any],
+    policy: dict[str, Any],
+) -> dict[str, Any]:
+    from api_retry_policy import can_retry, classify_batch_record, retry_delay_seconds
+
+    transaction = copy.deepcopy(state)
+    batch = next(b for b in transaction["batches"] if b["local_id"] == batch_id)
+    records = {row["custom_id"]: row for row in rows}
+    errors = []
+    failures = 0
+    unknown_success_cost = False
+    queue = transaction.setdefault("automatic_retry_queue", {})
+    for item, body, provider_error in resolve_results(provider, batch, rows, requests):
+        if provider_error:
+            failures += 1
+            account_failed_attempt(provider, transaction, item, body, batch, role)
+            decision = classify_batch_record(provider, records[item["custom_id"]])
+            attempts = physical_attempts(transaction, item["custom_id"])
+            retryable = bool(decision["retryable"]) and can_retry(policy, attempts)
+            transaction.setdefault("automatic_retry_history", []).append(
+                {
+                    "batch_id": batch_id,
+                    "custom_id": item["custom_id"],
+                    "physical_attempt": attempts,
+                    "decision": decision,
+                    "retry_scheduled": retryable,
+                    "recorded_at": now(),
+                }
+            )
+            if retryable:
+                queue[item["custom_id"]] = {
+                    "item_sha256": stable_digest(item, length=64),
+                    "attempts_used": attempts,
+                    "status": "waiting",
+                    "not_before": (
+                        datetime.fromisoformat(now())
+                        + timedelta(seconds=retry_delay_seconds(policy, attempts))
+                    ).isoformat(),
+                }
+            else:
+                error = "provider_failure_retry_exhausted_or_not_allowed"
+                transaction["conversations"][item["response_id"]]["error"] = error
+                errors.append(error)
+            continue
+        result = apply_result(plan, transaction, item, body or {})
+        unknown_success_cost = unknown_success_cost or result["cost_usd"] is None
+        if result["ok"]:
+            queue.pop(item["custom_id"], None)
+        else:
+            failures += 1
+            errors.append(result["error"])
+    batch.update(
+        status="accounting_unknown" if unknown_success_cost else "completed",
+        applied_at=now(),
+        request_errors=failures,
+    )
+    if errors:
+        transaction["blocked"] = {
+            "type": "paid_result_requires_review",
+            "local_id": batch_id,
+            "error_count": len(errors),
+            "at": now(),
+        }
+    return transaction
 
 
 class Transport:
@@ -289,6 +493,20 @@ def summarize(
         ),
         "cost_usd": provider_cost(state, provider),
         "pending_worst_case_usd": active_reservations(state),
+        "unreported_attempt_charge_bound_usd": unreported_charge_reservations(state),
+        "total_budget_exposure_usd": budget_exposure(state, provider),
+        "physical_submitted_attempts": sum(
+            batch["request_count"]
+            for batch in state["batches"]
+            if batch.get("remote_id")
+        ),
+        "historical_failed_attempts": sum(
+            batch.get("request_errors", 0) for batch in state["batches"]
+        ),
+        "automatic_retries_pending": len(state.get("automatic_retry_queue") or {}),
+        "billing_fully_settled": not unreported_charge_reservations(state)
+        and not state["usage"][provider].get("unknown_cost_results", 0)
+        and not active_reservations(state),
         "budget_cap_usd": cap,
         "blocked": state.get("blocked"),
         "first_formal_batch_verified": state.get("first_formal_batch_verified", False),
@@ -365,6 +583,13 @@ def run(args: argparse.Namespace) -> int:
     ):
         raise ValueError("Assistant turn-count mismatch")
     cap = float(config["budget_usd"][args.provider])
+    policy = None
+    if getattr(args, "retry_policy", None):
+        from api_retry_policy import load_retry_policy
+
+        policy = load_retry_policy(args.retry_policy)
+        if cap != {"openai": 20.0, "anthropic": 22.0}[args.provider]:
+            raise ValueError("Automatic retries require the unchanged authorized cap")
     output = args.output / args.provider
     if args.plan_only:
         print(
@@ -411,6 +636,11 @@ def run(args: argparse.Namespace) -> int:
             raise ValueError(
                 "Frozen plan changed; existing paid work must not be silently replaced"
             )
+        previous_policy = state.get("api_retry_policy")
+        if previous_policy and previous_policy != policy:
+            raise ValueError("Resume requires the same explicit automatic retry policy")
+        if policy:
+            state["api_retry_policy"] = copy.deepcopy(policy)
         state.setdefault("study_id", config["study_id"])
         state.setdefault(
             "first_formal_condition_ids",
@@ -441,7 +671,8 @@ def run(args: argparse.Namespace) -> int:
             return 2
         while True:
             # Poll/reconcile before constructing any further paid requests.
-            for batch in state["batches"]:
+            for batch_id in [batch["local_id"] for batch in state["batches"]]:
+                batch = next(b for b in state["batches"] if b["local_id"] == batch_id)
                 if batch["status"] in {"creating", "creation_unknown", "uploading"}:
                     remote_id = transport.recover_openai_creation(batch)
                     if not remote_id:
@@ -457,6 +688,18 @@ def run(args: argparse.Namespace) -> int:
                     save()
                 if batch["status"] == "prepared":
                     try:
+                        if policy:
+                            validate_paid_payload(
+                                args.provider,
+                                plan,
+                                state,
+                                batch,
+                                json.loads(
+                                    (output / batch["manifest_file"]).read_text()
+                                ),
+                                output / batch["payload_file"],
+                                role,
+                            )
                         transport.create(batch, output / batch["payload_file"], save)
                     except Exception as error:
                         state["blocked"] = {
@@ -492,10 +735,68 @@ def run(args: argparse.Namespace) -> int:
                     }
                     save()
                     continue
-                atomic_write(
-                    output / "batches" / (batch["local_id"] + ".results.json"), rows
+                raw_results_path = (
+                    output / "batches" / (batch["local_id"] + ".results.json")
                 )
+                if policy and raw_results_path.exists():
+                    try:
+                        if json.loads(raw_results_path.read_text()) != rows:
+                            raise ValueError(
+                                "Previously archived Batch results changed"
+                            )
+                    except Exception as error:
+                        state["blocked"] = {
+                            "type": "immutable_batch_result_changed",
+                            "local_id": batch_id,
+                            "details": safe_error(error),
+                            "at": now(),
+                        }
+                        save()
+                        return 2
+                else:
+                    atomic_write(raw_results_path, rows)
                 requests = json.loads((output / batch["manifest_file"]).read_text())
+                if policy:
+                    try:
+                        validate_paid_payload(
+                            args.provider,
+                            plan,
+                            state,
+                            batch,
+                            requests,
+                            output / batch["payload_file"],
+                            role,
+                        )
+                        transaction = apply_retry_aware_batch(
+                            args.provider,
+                            plan,
+                            state,
+                            batch_id,
+                            rows,
+                            requests,
+                            role,
+                            policy,
+                        )
+                        state.clear()
+                        state.update(transaction)
+                        if budget_exposure(state, args.provider) > cap + 1e-9:
+                            state["blocked"] = {
+                                "type": "budget_invariant_breach",
+                                "at": now(),
+                            }
+                        save()
+                    except Exception as error:
+                        state["blocked"] = {
+                            "type": "retry_result_validation_requires_review",
+                            "local_id": batch_id,
+                            "details": safe_error(error),
+                            "at": now(),
+                        }
+                        save()
+                        return 2
+                    if state.get("blocked"):
+                        return 2
+                    continue
                 try:
                     resolved = resolve_results(args.provider, batch, rows, requests)
                 except ValueError:
@@ -582,6 +883,23 @@ def run(args: argparse.Namespace) -> int:
                     save()
                     return 2
                 bundle = final_bundle(plan, state)
+                if policy:
+                    bundle["metadata"].update(
+                        api_retry_policy=copy.deepcopy(policy),
+                        automatic_retry_history=copy.deepcopy(
+                            state.get("automatic_retry_history", [])
+                        ),
+                        unreported_attempt_charge_reservations=copy.deepcopy(
+                            state.get("unreported_attempt_charge_reservations", [])
+                        ),
+                        physical_submitted_attempts=summary[
+                            "physical_submitted_attempts"
+                        ],
+                        historical_failed_attempts=summary[
+                            "historical_failed_attempts"
+                        ],
+                        billing_fully_settled=summary["billing_fully_settled"],
+                    )
                 final = output / "targets.json"
                 atomic_write(final, bundle)
                 atomic_write(
@@ -617,6 +935,8 @@ def run(args: argparse.Namespace) -> int:
                     for custom_id in b["custom_ids"]
                 }
                 candidates = [item for item in pending if item["custom_id"] not in busy]
+                if policy:
+                    candidates = retry_candidates(state, candidates)
                 if not state.get("first_formal_batch_verified"):
                     candidates = [
                         item
@@ -628,6 +948,7 @@ def run(args: argparse.Namespace) -> int:
                     cap
                     - provider_cost(state, args.provider)
                     - active_reservations(state)
+                    - unreported_charge_reservations(state)
                 )
                 chosen = []
                 reserved = 0.0
@@ -655,7 +976,22 @@ def run(args: argparse.Namespace) -> int:
                     + "\n"
                 )
                 digest = hashlib.sha256(rendered.encode()).hexdigest()
-                local_id = "batch_" + digest[:24]
+                attempts = {
+                    record["item"]["custom_id"]: physical_attempts(
+                        state, record["item"]["custom_id"]
+                    )
+                    + 1
+                    for record in chosen
+                }
+                namespace = (
+                    stable_digest(
+                        {"payload_sha256": digest, "logical_attempt_numbers": attempts},
+                        length=24,
+                    )
+                    if any(number > 1 for number in attempts.values())
+                    else digest[:24]
+                )
+                local_id = "batch_" + namespace
                 if any(b["local_id"] == local_id for b in state["batches"]):
                     raise ValueError("Refusing a duplicate paid batch payload")
                 payload_file = "batches/" + local_id + ".jsonl"
@@ -674,16 +1010,31 @@ def run(args: argparse.Namespace) -> int:
                     "reservation_usd": reserved,
                     "prepared_at": now(),
                 }
+                if policy:
+                    batch["logical_attempt_numbers"] = attempts
+                    for custom_id in attempts:
+                        queued = (state.get("automatic_retry_queue") or {}).get(
+                            custom_id
+                        )
+                        if queued:
+                            queued.update(status="inflight", retry_batch_id=local_id)
                 state["batches"].append(batch)
-                if (
-                    provider_cost(state, args.provider) + active_reservations(state)
-                    > cap + 1e-9
-                ):
+                if budget_exposure(state, args.provider) > cap + 1e-9:
                     raise ValueError(
                         "Budget reservation would exceed the configured cap"
                     )
                 save()
                 try:
+                    if policy:
+                        validate_paid_payload(
+                            args.provider,
+                            plan,
+                            state,
+                            batch,
+                            chosen,
+                            output / payload_file,
+                            role,
+                        )
                     transport.create(batch, output / payload_file, save)
                 except Exception as error:
                     state["blocked"] = {
@@ -722,6 +1073,11 @@ def main() -> int:
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--provider", choices=("openai", "anthropic"), required=True)
+    parser.add_argument(
+        "--retry-policy",
+        type=Path,
+        help="Explicit opt-in to the separately authorized bounded logical retry policy",
+    )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--plan-only", action="store_true")
     group.add_argument("--status", action="store_true")

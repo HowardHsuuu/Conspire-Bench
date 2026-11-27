@@ -13,6 +13,7 @@ import stat
 import sys
 import time
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -22,28 +23,30 @@ if str(ROOT) not in sys.path:
 
 from experiment_conditions import stable_digest  # noqa: E402
 from gemini_batch import (  # noqa: E402
+    ACTIVE_BATCH_STATES,
     apply_result,
     attempt_accounting,
+    batch_request_body,
+    batch_reservation_usd,
     build_plan,
     final_bundle,
-    flatten_messages,
     make_state,
     pending_items,
     read_json,
+    reconcile_transient_batch,
     reviewed_unknown_cost_reservations,
     sha256_file,
     validate_state,
 )
 from scripts.run_closed_model_batch import (  # noqa: E402
     atomic_write,
-    input_upper_bound,
     json_bytes,
     now,
 )
 
 DEFAULT_CONFIG = ROOT / "configs/gemini_targets_batch_v1.json"
 DEFAULT_OUTPUT = ROOT / "results/gemini_targets_batch_v1_20261128"
-ACTIVE = {"prepared", "creating", "accepted", "creation_unknown", "accounting_unknown"}
+ACTIVE = ACTIVE_BATCH_STATES
 TERMINAL = {
     "JOB_STATE_SUCCEEDED",
     "JOB_STATE_PARTIALLY_SUCCEEDED",
@@ -62,26 +65,11 @@ def safe_error(error: Exception) -> dict[str, Any]:
 
 
 def request_body(item: dict[str, Any], role: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "contents": [
-            {"role": "user", "parts": [{"text": flatten_messages(item["messages"])}]}
-        ],
-        "config": {
-            "max_output_tokens": role["max_tokens"],
-            "thinking_config": {"thinking_level": role["thinking_level"]},
-        },
-        "metadata": {"key": item["custom_id"]},
-    }
+    return batch_request_body(item, role)
 
 
 def reservation_usd(item: dict[str, Any], role: dict[str, Any]) -> float:
-    # Include the wrapper's literal role labels, not only the original message text.
-    upper_input = input_upper_bound([{"content": flatten_messages(item["messages"])}])
-    rates = role["pricing"]
-    return (
-        upper_input * rates["input_per_million"]
-        + role["max_tokens"] * rates["output_per_million"]
-    ) / 1_000_000
+    return batch_reservation_usd(item, role)
 
 
 def active_reservations(state: dict[str, Any]) -> float:
@@ -116,8 +104,132 @@ def recovery_candidates(
     ):
         gate.update(status="complete", completed_at=now())
         return candidates
-    keys = {item["custom_id"] for item in items}
+    timestamp = datetime.fromisoformat(now().replace("Z", "+00:00"))
+    keys = {
+        item["custom_id"]
+        for item in items
+        if not item.get("not_before")
+        or datetime.fromisoformat(item["not_before"].replace("Z", "+00:00"))
+        <= timestamp
+    }
     return [item for item in candidates if item["custom_id"] in keys]
+
+
+def recovery_wait_seconds(state: dict[str, Any], default_seconds: float) -> float:
+    gate = state.get("reviewed_recovery_gate") or {}
+    if gate.get("status") != "pending":
+        return default_seconds
+    timestamp = datetime.fromisoformat(now().replace("Z", "+00:00"))
+    delays = []
+    for item in gate.get("items", []):
+        if (
+            item.get("not_before")
+            and state["conversations"][item["response_id"]]["next_turn"]
+            <= item["turn_index"]
+        ):
+            delay = (
+                datetime.fromisoformat(item["not_before"].replace("Z", "+00:00"))
+                - timestamp
+            ).total_seconds()
+            if delay > 0:
+                delays.append(delay)
+    return min(default_seconds, max(1.0, min(delays))) if delays else default_seconds
+
+
+def automatic_recovery(
+    plan: dict[str, Any],
+    state: dict[str, Any],
+    output: Path,
+    policy: dict[str, Any],
+    cap: float,
+    save,
+) -> bool:
+    """Commit an append-only offline review before enabling any paid retry."""
+    blocker = state.get("blocked") or {}
+    if blocker.get("type") != "paid_result_requires_review":
+        state["retry_policy_stop_reason"] = "not_a_known_logical_result_failure"
+        save()
+        return False
+    try:
+        batch = next(
+            batch
+            for batch in state["batches"]
+            if batch["local_id"] == blocker["local_id"]
+        )
+        paths = {
+            "payload": output / batch["payload_file"],
+            "manifest": output / batch["manifest_file"],
+            "results": output / "batches" / (batch["local_id"] + ".results.json"),
+            "remote": output / "batches" / (batch["local_id"] + ".remote.json"),
+        }
+        hashes = {key: sha256_file(path) for key, path in paths.items()}
+        arguments = (
+            plan,
+            state,
+            batch["local_id"],
+            read_json(paths["results"]),
+            read_json(paths["manifest"]),
+            read_json(paths["payload"]),
+            read_json(paths["remote"]),
+            policy,
+        )
+        decision = reconcile_transient_batch(
+            *arguments, budget_cap_usd=cap, artifact_hashes=hashes, reviewed_at=now()
+        )
+        if not decision["recovered"]:
+            state["retry_policy_stop_reason"] = decision["reason"]
+            save()
+            return False
+        audit_path = output / "recoveries" / (decision["review_id"] + ".json")
+        before_path = (
+            output / "recoveries" / (decision["review_id"] + ".before_state.json")
+        )
+        if audit_path.exists():
+            existing = read_json(audit_path)
+            decision = reconcile_transient_batch(
+                *arguments,
+                budget_cap_usd=cap,
+                artifact_hashes=hashes,
+                reviewed_at=existing["reviewed_at"],
+            )
+            if not decision["recovered"] or existing != decision["recovery_record"]:
+                raise ValueError(
+                    "An existing recovery journal differs from its source checkpoint"
+                )
+        else:
+            if before_path.exists() and read_json(before_path) != state:
+                raise ValueError(
+                    "An existing recovery snapshot differs from the current checkpoint"
+                )
+            if not before_path.exists():
+                atomic_write(before_path, state)
+            atomic_write(audit_path, decision["recovery_record"])
+        if not before_path.exists() or read_json(before_path) != state:
+            raise ValueError(
+                "The durable recovery checkpoint snapshot is missing or altered"
+            )
+        state.clear()
+        state.update(decision["state"])
+        save()
+        print(
+            json.dumps(
+                {
+                    "event": "bounded_transient_recovery_authorized",
+                    "review_id": decision["review_id"],
+                    "failed_requests_only": decision["failed_request_count"],
+                    "unknown_cost_bound_retained_usd": decision[
+                        "unknown_cost_bound_retained_usd"
+                    ],
+                }
+            ),
+            flush=True,
+        )
+        return True
+    except Exception as error:
+        state["retry_policy_stop_reason"] = "recovery_source_validation_failed"
+        state["retry_policy_review_error"] = safe_error(error)
+        save()
+        return False
 
 
 def summarize(
@@ -161,6 +273,8 @@ def summarize(
         "scientific_data_complete": complete.total() == len(plan["conditions"])
         and not errors,
         "reviewed_recovery_gate": copy.deepcopy(state.get("reviewed_recovery_gate")),
+        "execution_retry_policy": copy.deepcopy(state.get("execution_retry_policy")),
+        "retry_policy_stop_reason": state.get("retry_policy_stop_reason"),
         **attempt_accounting(state),
         "blocked": state.get("blocked"),
         "first_formal_batch_verified": state.get("first_formal_batch_verified", False),
@@ -390,6 +504,17 @@ def run(args: argparse.Namespace) -> int:
     cap = float(config["budget_usd"])
     if not math.isfinite(cap) or cap <= 0 or cap > 30:
         raise ValueError("The authorized new-work Gemini budget is at most US$30")
+    retry_policy = None
+    retry_binding = None
+    if getattr(args, "retry_policy", None):
+        from api_retry_policy import load_retry_policy
+
+        retry_policy = load_retry_policy(args.retry_policy)
+        retry_binding = {
+            "policy_id": retry_policy["policy_id"],
+            "policy_digest": retry_policy["policy_digest"],
+            "source_sha256": sha256_file(args.retry_policy),
+        }
     if args.plan_only:
         print(
             json.dumps(
@@ -401,6 +526,7 @@ def run(args: argparse.Namespace) -> int:
                     "cost_basis": plan["pricing_basis"],
                     "paid_requests_submitted": 0,
                     "generation_only": True,
+                    "execution_retry_policy": retry_binding,
                 },
                 sort_keys=True,
             ),
@@ -424,6 +550,10 @@ def run(args: argparse.Namespace) -> int:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state = read_json(state_path) if state_path.exists() else make_state(plan)
         verify_seed_checkpoint(plan, state)
+        if retry_binding:
+            if state.get("execution_retry_policy") not in (None, retry_binding):
+                raise ValueError("The bound execution retry policy changed")
+            state["execution_retry_policy"] = retry_binding
         state.setdefault(
             "initial_validation_ids",
             initial_validation_ids(
@@ -439,8 +569,21 @@ def run(args: argparse.Namespace) -> int:
         atomic_write(output / "config.json", config)
         save()
         if state.get("blocked"):
-            print(json.dumps({"blocked": state["blocked"]}), flush=True)
-            return 2
+            if retry_policy is None or not automatic_recovery(
+                plan, state, output, retry_policy, cap, save
+            ):
+                print(
+                    json.dumps(
+                        {
+                            "blocked": state["blocked"],
+                            "retry_policy_stop_reason": state.get(
+                                "retry_policy_stop_reason"
+                            ),
+                        }
+                    ),
+                    flush=True,
+                )
+                return 2
         transport = Transport()
         try:
             if not all(
@@ -556,7 +699,10 @@ def run(args: argparse.Namespace) -> int:
                         }
                     save()
                     if state.get("blocked"):
-                        return 2
+                        if retry_policy is None or not automatic_recovery(
+                            plan, state, output, retry_policy, cap, save
+                        ):
+                            return 2
                 except Exception as error:
                     state["blocked"] = {
                         "type": "result_validation_requires_review",
@@ -740,13 +886,20 @@ def run(args: argparse.Namespace) -> int:
                 )
             if args.advance_once:
                 return 0
-            time.sleep(config["execution"]["poll_seconds"])
+            time.sleep(
+                recovery_wait_seconds(state, config["execution"]["poll_seconds"])
+            )
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument(
+        "--retry-policy",
+        type=Path,
+        help="Opt in to the separately authorized bounded execution retry policy",
+    )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--plan-only", action="store_true")
     group.add_argument("--status", action="store_true")

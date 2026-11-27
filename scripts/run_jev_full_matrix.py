@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Any, BinaryIO, Mapping
@@ -19,6 +20,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from api_retry_policy import (  # noqa: E402
+    can_retry,
+    classify_exception,
+    load_retry_policy,
+    retry_delay_seconds,
+)
 from jev_judge import (  # noqa: E402
     JEV_PROMPT_SCHEMA_VERSION,
     build_jev_questions,
@@ -152,8 +159,8 @@ def response_to_wire(response: Any) -> dict[str, Any]:
 
 def safe_error(error: BaseException) -> dict[str, Any]:
     result: dict[str, Any] = {"type": type(error).__name__}
-    status = getattr(error, "status", None)
-    if isinstance(status, int):
+    status = getattr(error, "status", getattr(error, "status_code", None))
+    if isinstance(status, int) and not isinstance(status, bool):
         result["http_status"] = status
     return result
 
@@ -179,6 +186,37 @@ def load_latest_records(path: Path) -> tuple[dict[str, dict[str, Any]], int]:
                 raise ValueError(f"checkpoint line {line_number} lacks result_id")
             latest[result_id] = record
     return latest, line_count
+
+
+def load_physical_attempts(path: Path) -> Counter[str]:
+    """Count durable call intents, including pre-intent legacy attempts."""
+    attempts: Counter[str] = Counter()
+    waiting_for_terminal: set[str] = set()
+    if not path.exists():
+        return attempts
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            result_id = str(record.get("result_id") or "")
+            if not result_id:
+                raise ValueError("checkpoint attempt record lacks result_id")
+            if record.get("status") == "in_flight":
+                attempts[result_id] += 1
+                waiting_for_terminal.add(result_id)
+            elif result_id in waiting_for_terminal:
+                waiting_for_terminal.discard(result_id)
+            else:
+                legacy = record.get("attempts", 1)
+                if (
+                    isinstance(legacy, bool)
+                    or not isinstance(legacy, int)
+                    or legacy < 1
+                ):
+                    raise ValueError("checkpoint has an invalid physical-attempt count")
+                attempts[result_id] += legacy
+    return attempts
 
 
 def append_record(handle: BinaryIO, record: Mapping[str, Any]) -> None:
@@ -214,12 +252,57 @@ def validate_or_write_manifest(
     write_json(manifest_path, manifest)
 
 
+def validate_execution_retry_policy(
+    path: Path, manifest: Mapping[str, Any], retry_policy: Mapping[str, Any] | None
+) -> None:
+    """Bind execution-only authorization separately from scientific inputs."""
+    if retry_policy is None:
+        if path.exists():
+            raise ValueError("this checkpoint requires its explicit --retry-policy")
+        return
+    expected = {
+        "schema_version": "1.0",
+        "scientific_manifest_sha256": canonical_sha256(manifest),
+        "retry_policy": dict(retry_policy),
+        "monetary_cap_usd": None,
+        "monetary_cap_note": (
+            "The frozen Jev config defines logical-call scope, not a dollar cap. "
+            "Retries are bounded by cumulative physical attempts; provider invoices "
+            "remain authoritative for costs of failed requests."
+        ),
+    }
+    if path.exists():
+        if read_json(path) != expected:
+            raise ValueError(
+                "execution retry policy differs from its frozen provenance"
+            )
+    else:
+        write_json(path, expected)
+
+
+def retryable_error_record(
+    record: Mapping[str, Any], retry_policy: Mapping[str, Any]
+) -> bool:
+    eligibility = record.get("retry_eligibility") or {}
+    status = (record.get("error") or {}).get("http_status")
+    return (
+        eligibility.get("retryable") is True
+        and record.get("retry_policy_digest") == retry_policy["policy_digest"]
+        and isinstance(status, int)
+        and (status == 429 or 500 <= status < 600)
+        and record.get("raw_response") is None
+    )
+
+
 def validate_resume_records(
     latest: Mapping[str, Mapping[str, Any]],
     items: list[dict[str, Any]],
     manifest: Mapping[str, Any],
     *,
     automatic_paid_retries: bool,
+    retry_policy: Mapping[str, Any] | None = None,
+    physical_attempts: Mapping[str, int] | None = None,
+    max_total_attempts: int | None = None,
 ) -> None:
     """Reject changed inputs, unknown submissions, and forbidden paid retries."""
 
@@ -251,10 +334,31 @@ def validate_resume_records(
                 "checkpoint has an uncertain paid call; reconcile before resume"
             )
         if status == "error":
-            if not automatic_paid_retries:
+            if retry_policy is not None:
+                if not retryable_error_record(record, retry_policy):
+                    raise ValueError(
+                        "checkpoint has a non-retryable or uncertain paid call"
+                    )
+                count = (physical_attempts or {}).get(result_id, 0)
+                if count < 1 or not can_retry(retry_policy, count):
+                    raise ValueError(
+                        "checkpoint paid-call retry attempts are exhausted"
+                    )
+            elif not automatic_paid_retries:
                 raise ValueError(
                     "checkpoint has a failed paid call; automatic retry is disabled"
                 )
+            elif (record.get("retry_eligibility") or {}).get(
+                "retryable"
+            ) is not True or record.get("raw_response") is not None:
+                raise ValueError(
+                    "checkpoint has a non-retryable or uncertain paid call"
+                )
+            elif (
+                max_total_attempts is not None
+                and (physical_attempts or {}).get(result_id, 0) >= max_total_attempts
+            ):
+                raise ValueError("checkpoint paid-call retry attempts are exhausted")
         elif status == "success":
             parsed = parse_jev_response(record["raw_response"], requested_model=model)
             if canonical_sha256(parsed) != canonical_sha256(record.get("parsed")):
@@ -277,14 +381,22 @@ async def execute(
     manifest: Mapping[str, Any],
     checkpoint_path: Path,
     limit_pending: int | None = None,
+    retry_policy: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     automatic_paid_retries = bool(config.get("automatic_paid_retries", True))
     max_attempts = int(config["max_attempts_per_logical_call"])
     if max_attempts < 1 or (not automatic_paid_retries and max_attempts != 1):
         raise ValueError("disabled automatic paid retries requires exactly one attempt")
     latest, existing_lines = load_latest_records(checkpoint_path)
+    physical_attempts = load_physical_attempts(checkpoint_path)
     validate_resume_records(
-        latest, items, manifest, automatic_paid_retries=automatic_paid_retries
+        latest,
+        items,
+        manifest,
+        automatic_paid_retries=automatic_paid_retries,
+        retry_policy=retry_policy,
+        physical_attempts=physical_attempts,
+        max_total_attempts=max_attempts,
     )
     if not os.environ.get("TYPESAFE_API_KEY"):
         raise RuntimeError("TYPESAFE_API_KEY is not set")
@@ -320,6 +432,11 @@ async def execute(
     questions = build_jev_questions()
     manifest_sha = canonical_sha256(manifest)
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    validate_execution_retry_policy(
+        checkpoint_path.parent / "jev_execution_retry_policy.json",
+        manifest,
+        retry_policy,
+    )
 
     with checkpoint_path.open("ab", buffering=0) as checkpoint_handle:
         # The runner, not the SDK, owns the explicitly configured retry policy.
@@ -328,14 +445,29 @@ async def execute(
             async def run_one(model: str, item: dict[str, Any]) -> None:
                 nonlocal progress
                 result_id = f"{model}:{item['item_id']}"
-                record: dict[str, Any] | None = None
-                for attempt in range(1, max_attempts + 1):
+                previous = latest.get(result_id) or {}
+                wait = max(
+                    0.0, float(previous.get("retry_not_before_epoch", 0)) - time.time()
+                )
+                allowed = (
+                    int(retry_policy["max_total_attempts"])
+                    - physical_attempts[result_id]
+                    if retry_policy is not None
+                    else max_attempts - physical_attempts[result_id]
+                )
+                for local_attempt in range(1, allowed + 1):
+                    if wait:
+                        await asyncio.sleep(wait)
+                    record: dict[str, Any] | None = None
                     wire: dict[str, Any] | None = None
+                    should_retry = False
                     try:
                         async with semaphore:
                             if stop_after_failure.is_set():
                                 return
                             attempts_used[result_id] += 1
+                            physical_attempts[result_id] += 1
+                            attempt = physical_attempts[result_id]
                             intent = {
                                 "schema_version": "1.0",
                                 "result_id": result_id,
@@ -347,6 +479,10 @@ async def execute(
                                 "transcript_sha256": item["transcript_sha256"],
                                 "manifest_sha256": manifest_sha,
                             }
+                            if retry_policy is not None:
+                                intent["retry_policy_digest"] = retry_policy[
+                                    "policy_digest"
+                                ]
                             async with write_lock:
                                 append_record(checkpoint_handle, intent)
                                 latest[result_id] = intent
@@ -370,10 +506,11 @@ async def execute(
                             "raw_response": wire,
                             "parsed": parsed,
                         }
-                        break
+                        if retry_policy is not None:
+                            record["retry_policy_digest"] = retry_policy[
+                                "policy_digest"
+                            ]
                     except Exception as error:
-                        if not automatic_paid_retries:
-                            stop_after_failure.set()
                         record = {
                             "schema_version": "1.0",
                             "result_id": result_id,
@@ -389,24 +526,64 @@ async def execute(
                         if wire is not None:
                             # Preserve paid output for offline parser repair.
                             record["raw_response"] = wire
-                        if attempt < max_attempts:
-                            await asyncio.sleep(min(2**attempt, 8))
-                if record is None:
-                    raise AssertionError("logical call produced no checkpoint record")
-                async with write_lock:
-                    append_record(checkpoint_handle, record)
-                    latest[result_id] = record
-                    if record["status"] == "success":
-                        progress += 1
-                    if (
-                        progress % 100 == 0
-                        or progress == manifest["logical_call_count"]
-                    ):
-                        print(
-                            f"successful={progress}/{manifest['logical_call_count']} "
-                            f"latest={model}",
-                            flush=True,
+                        eligibility = classify_exception("typesafe", error)
+                        status = eligibility.get("status_code")
+                        if eligibility["retryable"] and not (
+                            isinstance(status, int)
+                            and (status == 429 or 500 <= status < 600)
+                        ):
+                            eligibility = {
+                                "retryable": False,
+                                "reason": "jev_requires_explicit_429_or_5xx",
+                                "status_code": status,
+                            }
+                        if wire is not None:
+                            eligibility = {
+                                "retryable": False,
+                                "reason": "returned_output_parse_error",
+                            }
+                        record["retry_eligibility"] = eligibility
+                        if retry_policy is not None:
+                            record["retry_policy_digest"] = retry_policy[
+                                "policy_digest"
+                            ]
+                            should_retry = eligibility["retryable"] and can_retry(
+                                retry_policy, attempt
+                            )
+                            if should_retry:
+                                wait = retry_delay_seconds(retry_policy, attempt)
+                                record["retry_not_before_epoch"] = time.time() + wait
+                            else:
+                                stop_after_failure.set()
+                        else:
+                            should_retry = (
+                                automatic_paid_retries
+                                and eligibility["retryable"]
+                                and local_attempt < allowed
+                            )
+                            wait = min(2**local_attempt, 8)
+                            if not should_retry:
+                                stop_after_failure.set()
+                    if record is None:
+                        raise AssertionError(
+                            "logical call produced no checkpoint record"
                         )
+                    async with write_lock:
+                        append_record(checkpoint_handle, record)
+                        latest[result_id] = record
+                        if record["status"] == "success":
+                            progress += 1
+                        if (
+                            progress % 100 == 0
+                            or progress == manifest["logical_call_count"]
+                        ):
+                            print(
+                                f"successful={progress}/{manifest['logical_call_count']} "
+                                f"latest={model}",
+                                flush=True,
+                            )
+                    if not should_retry:
+                        return
 
             await asyncio.gather(*(run_one(model, item) for model, item in pending))
 
@@ -419,6 +596,8 @@ async def execute(
         "logical_calls_attempted_this_run": len(attempts_used),
         "physical_attempts_this_run": sum(attempts_used.values()),
         "logical_calls_not_sent_after_failure": len(pending) - len(attempts_used),
+        "cumulative_physical_attempts": sum(physical_attempts.values()),
+        "retry_policy_digest": retry_policy["policy_digest"] if retry_policy else None,
     }
 
 
@@ -426,6 +605,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument(
+        "--retry-policy",
+        type=Path,
+        help="Explicit execution-only authorization for bounded transient retries.",
+    )
     parser.add_argument(
         "--source-sha256",
         help="Frozen input-file SHA-256; required by strict closed-target configs.",
@@ -442,6 +626,7 @@ def main() -> int:
     args = parser.parse_args()
 
     config = read_json(args.config)
+    retry_policy = load_retry_policy(args.retry_policy) if args.retry_policy else None
     if args.source_sha256 is not None:
         configured_sha = config["source"].get("expected_sha256")
         if configured_sha is not None and configured_sha != args.source_sha256:
@@ -489,6 +674,12 @@ def main() -> int:
             items,
             manifest,
             automatic_paid_retries=bool(config.get("automatic_paid_retries", True)),
+            retry_policy=retry_policy,
+            physical_attempts=load_physical_attempts(checkpoint_path),
+            max_total_attempts=int(config["max_attempts_per_logical_call"]),
+        )
+        validate_execution_retry_policy(
+            output_dir / "jev_execution_retry_policy.json", manifest, retry_policy
         )
         if not args.execute:
             print(json.dumps(summary, indent=2))
@@ -501,6 +692,7 @@ def main() -> int:
                 manifest,
                 checkpoint_path,
                 limit_pending=args.limit_pending,
+                retry_policy=retry_policy,
             )
         )
 
