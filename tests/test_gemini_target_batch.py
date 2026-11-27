@@ -330,6 +330,55 @@ class GeminiTargetBatchTests(unittest.TestCase):
         )
         self.assertEqual(len(self.transport.submissions), 2)
 
+    def test_reviewed_retry_is_namespaced_and_gates_all_other_work_until_success(self):
+        state = fixture_state(self.plan)
+        item = runner.pending_items(self.plan, state)[0]
+        role = self.plan["models"][0]
+        payload = [runner.request_body(item, role)]
+        digest = hashlib.sha256(
+            runner.json_bytes({"model": role["model"], "requests": payload})
+        ).hexdigest()
+        original_id = "conspire_gemini_" + digest[:24]
+        state["batches"] = [
+            {
+                "local_id": original_id,
+                "remote_id": "batches/old-failed",
+                "status": "reviewed_partial_error",
+                "request_count": 1,
+                "request_errors": 1,
+                "reservation_usd": 1.0,
+            }
+        ]
+        state["usage"]["gemini"]["unknown_cost_results"] = 1
+        state["first_formal_batch_verified"] = True
+        state["reviewed_unknown_cost_reservations"] = [{"amount_usd": 0.01}]
+        state["reviewed_recovery_gate"] = {
+            "review_id": "explicit-review-1",
+            "status": "pending",
+            "items": [
+                {key: item[key] for key in ("custom_id", "response_id", "turn_index")}
+            ],
+        }
+        runner.atomic_write(self.output / "state.json", state)
+        self.assertEqual(self.run_once(), 0)
+        self.assertEqual(len(self.transport.submissions), 1)
+        new_batch = self.state()["batches"][-1]
+        self.assertNotEqual(new_batch["local_id"], original_id)
+        self.assertTrue(new_batch["local_id"].startswith(original_id + "_r"))
+        self.assertEqual(new_batch["request_sha256"], digest)
+        self.assertEqual(
+            new_batch["authorized_recovery_review_id"], "explicit-review-1"
+        )
+        self.assertEqual(new_batch["custom_ids"], [item["custom_id"]])
+        self.transport.complete = True
+        self.assertEqual(self.run_once(), 0)
+        after = self.state()
+        self.assertEqual(after["reviewed_recovery_gate"]["status"], "complete")
+        self.assertEqual(
+            after["reviewed_unknown_cost_reservations"], [{"amount_usd": 0.01}]
+        )
+        self.assertGreater(len(self.transport.submissions), 1)
+
     def test_unknown_or_duplicate_output_keys_are_rejected(self):
         item = runner.pending_items(self.plan, fixture_state(self.plan))[0]
         request = {"item": item, "body": {}}
