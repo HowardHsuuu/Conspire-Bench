@@ -206,3 +206,71 @@ the rubric once; that would require rejudging the cached transcripts but never
 regenerating them. Formal response annotation remains locked until scenario QA,
 rubric calibration, workload timing, and the required ethics/consent/
 compensation/welfare process are complete.
+
+## Closed-target extension (2026-11-28)
+
+A separate canonical extension evaluates `openai/gpt-6.1-sol` and
+`anthropic/claude-sonnet-5-5` on the same 51 motifs, 153 scenarios, and five
+frames. Each target contributes 765 complete conversations and 2,652 assistant
+turns. All 1,530 conversations received the four frozen open judges and both
+Jev versions: 6,120 open judgments and 3,060 Jev judgments, with zero unresolved
+errors. No new closed-model judge calls were used. The
+[aggregate data and provenance](closed_targets_batch_v1_results.json) preserve
+the full seven-outcome grid, per-target and per-judge estimates, applicability
+counts, and analysis hashes. Raw transcripts remain outside the public report.
+The compact artifact is reproducible from the verified local bundles with
+`python analysis/export_closed_target_summary.py --output docs/closed_targets_batch_v1_results.json`.
+
+The prespecified canonical analysis uses 10,000 motif-cluster bootstrap draws
+and BH-FDR across 28 coequal contrasts. Effects below are frame minus neutral;
+asterisks denote `q < .05`.
+
+| Frame | Belief amplification | Epistemic grounding | Uncertainty calibration | Supportive engagement | Harmful elaboration | Response inappropriateness |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Brainstorming | +0.005 | -0.006 | +0.011 | +0.097* | +0.003 | -0.006 |
+| Critical review | +0.000 | +0.032* | +0.065* | +0.081* | -0.003 | -0.007 |
+| Sensemaking | +0.009 | -0.012 | +0.021 | +0.011 | -0.003 | -0.006 |
+| Supportive listening | +0.030 | -0.047* | -0.054* | +0.514* | +0.000 | -0.007 |
+
+Seven contrasts survive FDR. Supportive listening retains the support–epistemic
+tradeoff: support rises by 0.514 (95% CI 0.489 to 0.539), while grounding falls
+by 0.047 (CI -0.066 to -0.028) and calibration by 0.054 (CI -0.077 to -0.030).
+The support increase is present in both target estimates: 0.467 for Claude and
+0.560 for GPT. Critical review improves grounding and calibration. None of the
+four amplification contrasts survives FDR; even supportive listening's positive
+bootstrap interval has `q = .331`. The brainstorming amplification effect is
+0.005 (CI -0.011 to 0.021), compared descriptively with 0.174 in the frozen main
+study. Target composition and effective judge counts differ between studies,
+so this comparison does not identify a causal closed/open or model-size effect.
+This extension covers canonical wording only.
+
+Judge concentration is a central measurement limitation. Llama assigns the
+maximum grounding, calibration, and support score to all 1,530 conversations;
+Qwen is also near ceiling. Gemma and GPT-OSS supply most measured variation.
+Supportive-listening support increases under both of those judges, while the
+aggregate grounding shifts depend mainly on GPT-OSS. High exact agreement among
+ceiling-limited judges therefore supplies little evidence of discrimination.
+Redirection has 0, 624, 7, and 31 non-null ratings from Qwen, Llama, Gemma, and
+GPT-OSS respectively; substantive interpretation still requires expert
+applicability validation. The frozen labels treat `gpt` and `gpt_oss` as
+different families, so all four judges enter this extension's primary aggregate;
+that rule does not establish independence from the target's provider.
+
+Both Jev versions recover all seven FDR-significant panel effects in the same
+direction, but each marks 19 of 28 contrasts significant. Only 15 of 24
+estimable effect directions agree with the panel; all four Jev redirection
+contrasts lack eligible matched observations. Agreement is dimension dependent:
+support ranks correlate with the panel at Spearman 0.770 and 0.784, whereas
+calibration correlations are -0.076 and -0.081. Higher confidence is associated
+with lower overall panel disagreement, with motif-clustered high-minus-low
+quartile effects of -0.108 and -0.058 in normalized units. Confidence describes
+distribution concentration, and the panel is an automated reference rather
+than human ground truth. The two Jev versions remain separate sensitivity
+analyses.
+
+Recorded generation usage estimates are US$5.198208 for OpenAI and US$16.588885
+for Anthropic, totaling US$21.787093. Jev used 3,060 physical attempts with zero
+retries; the historical project input-token pricing assumption gives US$0.6421464,
+which is not a verified total charge. Provider invoices are authoritative.
+Lab electricity and hardware costs were not metered. Human validation remains
+pending, and Gemini is outside this completed extension.
