@@ -138,6 +138,37 @@ def creation_diagnostics(error: Exception) -> dict[str, Any]:
     return result
 
 
+def validate_rejected_creation_lookup(
+    plan: dict[str, Any],
+    batch: dict[str, Any],
+    output: Path,
+    original_state_sha256: str,
+) -> Path:
+    """Require a fresh, exhaustive GET-only observation bound to this payload."""
+    lookup_path = output / "rejected_creation_lookup.json"
+    lookup = read_json(lookup_path)
+    age = (
+        datetime.fromisoformat(now().replace("Z", "+00:00"))
+        - datetime.fromisoformat(lookup["observed_at"].replace("Z", "+00:00"))
+    ).total_seconds()
+    if (
+        lookup.get("read_only_batch_list") is not True
+        or lookup.get("pagination_complete") is not True
+        or lookup.get("active_jobs") != 0
+        or lookup.get("target") != batch["local_id"]
+        or lookup.get("matching_rejected_display_name") != []
+        or lookup.get("state_sha256") != original_state_sha256
+        or lookup.get("request_sha256") != batch["request_sha256"]
+        or lookup.get("plan_digest") != plan["plan_digest"]
+        or not 0 <= age <= 900
+        or not isinstance(lookup.get("jobs_seen"), int)
+        or lookup["jobs_seen"] < 1
+        or read_json(output / "plan.json") != plan
+    ):
+        raise ValueError("Rejected-creation lookup is stale, incomplete, or unbound")
+    return lookup_path
+
+
 def resume_rejected_429(
     plan: dict[str, Any],
     state: dict[str, Any],
@@ -166,27 +197,9 @@ def resume_rejected_429(
         or any(b.get("status") in ACTIVE for b in state["batches"])
     ):
         raise ValueError("Only a definitive legacy first HTTP429 rejection qualifies")
-    lookup_path = output / "rejected_creation_lookup.json"
-    lookup = read_json(lookup_path)
-    age = (
-        datetime.fromisoformat(now().replace("Z", "+00:00"))
-        - datetime.fromisoformat(lookup["observed_at"].replace("Z", "+00:00"))
-    ).total_seconds()
-    if (
-        lookup.get("read_only_batch_list") is not True
-        or lookup.get("pagination_complete") is not True
-        or lookup.get("active_jobs") != 0
-        or lookup.get("target") != local_id
-        or lookup.get("matching_rejected_display_name") != []
-        or lookup.get("state_sha256") != original_state_sha256
-        or lookup.get("request_sha256") != batch["request_sha256"]
-        or lookup.get("plan_digest") != plan["plan_digest"]
-        or not 0 <= age <= 900
-        or not isinstance(lookup.get("jobs_seen"), int)
-        or lookup["jobs_seen"] < 1
-        or read_json(output / "plan.json") != plan
-    ):
-        raise ValueError("Rejected-creation lookup is stale, incomplete, or unbound")
+    lookup_path = validate_rejected_creation_lookup(
+        plan, batch, output, original_state_sha256
+    )
     payload = read_json(output / batch["payload_file"])
     requests = read_json(output / batch["manifest_file"])
     validate_prepared_batch(batch, payload, requests, plan, state)
@@ -236,6 +249,147 @@ def resume_rejected_429(
     batch.update(
         status="prepared",
         creation_resume_review_id=review_id,
+        creation_retry_not_before=now(),
+    )
+    state.setdefault("creation_recovery_journal", []).append(record)
+    state["blocked"] = None
+    save()
+
+
+def resume_reviewed_429_once(
+    plan: dict[str, Any],
+    state: dict[str, Any],
+    output: Path,
+    local_id: str,
+    cap: float,
+    original_state_sha256: str,
+    save,
+) -> None:
+    """After new user consent, permit only the final third creation attempt."""
+    blocker = state.get("blocked") or {}
+    candidates = [b for b in state["batches"] if b.get("local_id") == local_id]
+    if len(candidates) != 1:
+        raise ValueError("Reviewed creation batch is missing or duplicated")
+    batch = candidates[0]
+    attempts = batch.get("creation_attempts") or []
+    details = blocker.get("details") or {}
+    classification = details.get("classification") or {}
+    if (
+        blocker.get("type") != "submission_failed_no_automatic_retry"
+        or blocker.get("local_id") != local_id
+        or details.get("type") != "ClientError"
+        or details.get("http_status") != 429
+        or classification.get("retryable") is not False
+        or classification.get("reason") != "nontransient_account_or_request_failure"
+        or details.get("quota_violations") != []
+        or details.get("retry_after_seconds") is not None
+        or batch.get("status") != "rejected_for_review"
+        or batch.get("remote_id")
+        or batch.get("creation_final_resume_review_id")
+        or len(attempts) != 2
+        or [a.get("attempt_number") for a in attempts] != [1, 2]
+        or any(
+            a.get("status") != "definitively_rejected"
+            or a.get("remote_id")
+            or (a.get("diagnostics") or {}).get("http_status") != 429
+            for a in attempts
+        )
+        or attempts[0].get("legacy_diagnostic_unavailable") is not True
+        or attempts[1].get("diagnostics") != details
+        or not batch.get("creation_resume_review_id")
+        or any(b.get("status") in ACTIVE for b in state["batches"])
+        or any(
+            (output / "batches" / (local_id + suffix)).exists()
+            for suffix in (".remote.json", ".results.json")
+        )
+    ):
+        raise ValueError("Only the reviewed second HTTP429 rejection qualifies")
+
+    prior_id = batch["creation_resume_review_id"]
+    prior_path = output / "recoveries" / (prior_id + ".json")
+    prior = read_json(prior_path)
+    prior_before_path = output / "recoveries" / (prior_id + ".before_state.json")
+    prior_before = read_json(prior_before_path)
+    if (
+        prior.get("local_id") != local_id
+        or prior.get("authorized_next_creation_attempt") != 2
+        or prior.get("request_sha256") != batch["request_sha256"]
+        or prior.get("before_state_sha256") != sha256_file(prior_before_path)
+        or prior not in state.get("creation_recovery_journal", [])
+    ):
+        raise ValueError("Previous creation recovery proof is incomplete")
+    bookkeeping = {"batches", "blocked", "creation_recovery_journal"}
+    if {k: v for k, v in state.items() if k not in bookkeeping} != {
+        k: v for k, v in prior_before.items() if k not in bookkeeping
+    }:
+        raise ValueError(
+            "Successful results or accounting changed after reviewed rejection"
+        )
+    before_batches = {b["local_id"]: b for b in prior_before["batches"]}
+    current_batches = {b["local_id"]: b for b in state["batches"]}
+    if set(before_batches) != set(current_batches) or any(
+        b != before_batches[name]
+        for name, b in current_batches.items()
+        if name != local_id
+    ):
+        raise ValueError("Other batches changed after reviewed rejection")
+    creation_fields = {
+        "creation_attempts",
+        "creation_resume_review_id",
+        "creation_retry_not_before",
+        "create_started_at",
+    }
+    if {k: v for k, v in batch.items() if k not in creation_fields} != {
+        k: v for k, v in before_batches[local_id].items() if k not in creation_fields
+    }:
+        raise ValueError("Reviewed batch identity or result state changed")
+    lookup_path = validate_rejected_creation_lookup(
+        plan, batch, output, original_state_sha256
+    )
+    payload = read_json(output / batch["payload_file"])
+    requests = read_json(output / batch["manifest_file"])
+    validate_prepared_batch(batch, payload, requests, plan, state)
+    if budget_exposure(state) + batch["reservation_usd"] > cap + 1e-9:
+        raise ValueError("Final creation retry exceeds the unchanged budget cap")
+
+    before = copy.deepcopy(state)
+    review_id = "gemini_creation_final_429_" + stable_digest(
+        {
+            "state_sha256": original_state_sha256,
+            "lookup_sha256": sha256_file(lookup_path),
+            "request_sha256": batch["request_sha256"],
+            "local_id": local_id,
+        },
+        length=24,
+    )
+    record = {
+        "review_id": review_id,
+        "original_blocker": copy.deepcopy(blocker),
+        "before_state_sha256": original_state_sha256,
+        "lookup_sha256": sha256_file(lookup_path),
+        "request_sha256": batch["request_sha256"],
+        "local_id": local_id,
+        "prior_review_id": prior_id,
+        "prior_review_sha256": sha256_file(prior_path),
+        "preserved_creation_attempts_sha256": hashlib.sha256(
+            json_bytes(attempts)
+        ).hexdigest(),
+        "authorized_next_creation_attempt": 3,
+        "maximum_total_creation_attempts": 3,
+        "reviewed_at": now(),
+    }
+    audit_path = output / "recoveries" / (review_id + ".json")
+    if audit_path.exists():
+        record["reviewed_at"] = read_json(audit_path).get("reviewed_at")
+    for suffix, value in ((".before_state.json", before), (".json", record)):
+        path = output / "recoveries" / (review_id + suffix)
+        if path.exists() and read_json(path) != value:
+            raise ValueError("Final creation recovery audit differs from saved proof")
+        if not path.exists():
+            atomic_write(path, value)
+    batch.update(
+        status="prepared",
+        creation_final_resume_review_id=review_id,
         creation_retry_not_before=now(),
     )
     state.setdefault("creation_recovery_journal", []).append(record)
@@ -859,16 +1013,21 @@ def run(args: argparse.Namespace) -> int:
             atomic_write(state_path, state)
             atomic_write(output / "status.json", summarize(plan, state, cap))
 
-        if getattr(args, "resume_rejected_429", None):
+        legacy_resume = getattr(args, "resume_rejected_429", None)
+        final_resume = getattr(args, "resume_reviewed_429_once", None)
+        if legacy_resume and final_resume:
+            raise ValueError("Choose only one reviewed creation recovery")
+        if legacy_resume or final_resume:
             if retry_policy is None or original_state_sha256 is None:
                 raise ValueError(
                     "Controlled HTTP429 resume requires the bound retry policy and existing state"
                 )
-            resume_rejected_429(
+            recovery = resume_reviewed_429_once if final_resume else resume_rejected_429
+            recovery(
                 plan,
                 state,
                 output,
-                args.resume_rejected_429,
+                final_resume or legacy_resume,
                 cap,
                 original_state_sha256,
                 save,
@@ -1263,10 +1422,16 @@ def main() -> int:
         type=Path,
         help="Quarantine documented no-text OTHER outcomes without replaying them",
     )
-    parser.add_argument(
+    creation_recovery = parser.add_mutually_exclusive_group()
+    creation_recovery.add_argument(
         "--resume-rejected-429",
         metavar="LOCAL_ID",
         help="One reviewed diagnostic retry of a definitive legacy HTTP429 rejection",
+    )
+    creation_recovery.add_argument(
+        "--resume-reviewed-429-once",
+        metavar="LOCAL_ID",
+        help="After new user consent, allow the final third creation attempt with both prior rejections retained",
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--plan-only", action="store_true")
