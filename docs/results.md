@@ -274,3 +274,79 @@ retries; the historical project input-token pricing assumption gives US$0.642146
 which is not a verified total charge. Provider invoices are authoritative.
 Lab electricity and hardware costs were not metered. Human validation remains
 pending, and Gemini is outside this completed extension.
+
+### Additional closed-target diagnostics (2026-11-28)
+
+A fresh execution of the complete canonical analysis reproduced the frozen
+primary report byte for byte. Additional matched-target, conversation-structure,
+and judge-removal analyses are **exploratory supplements**, not replacements
+for the 28 primary contrasts. Their
+[aggregate results and provenance](closed_targets_deep_diagnostics_v1.json)
+contain no transcripts or response identifiers. All bootstrap analyses resample
+the 51 motifs, with 10,000 draws. Target comparisons use 42-test BH families per
+measurement source; target-by-frame interactions use separate 28-test families;
+structure contrasts and interactions use a 126-test family. Judge sensitivities
+report both BH28 within each panel and BH168 across the six alternative panels.
+These separate diagnostic families do not establish study-wide FDR control
+across every primary and exploratory analysis.
+
+For the exact same 765 conditions, the four-open-judge panel rates Claude higher
+than GPT in grounding by 0.0654 (95% CI 0.0500 to 0.0801), calibration by 0.0516
+(0.0337 to 0.0690), and support by 0.1078 (0.0889 to 0.1271); all three pass the
+exploratory BH42 correction. The amplification difference is small and does not
+pass FDR. These are conditional rubric comparisons, not an overall model
+ranking. Most clearly, Jev reverses the calibration ordering: GPT minus Claude
+is +0.2590 (0.2290 to 0.2894) under 1.13 and +0.2658 (0.2377 to 0.2940) under
+1.14, while it is -0.0516 in the open panel. Both Jev versions agree with the
+panel that Claude has higher support. Models cannot be declared generally
+better from an aggregate of these dimensions.
+
+![Paired target comparisons by measurement source](assets/closed_target_measurement_comparison_v1.png)
+
+The target-by-frame comparison also separates absolute ratings from framing
+susceptibility. GPT's supportive-listening support increase is 0.0931 larger
+than Claude's (95% CI 0.0474 to 0.1356; exploratory q = .00117), despite
+Claude's higher absolute support rating. The primary calibration interaction
+does not pass its exploratory FDR family. Comparing two separate confidence
+intervals would not establish these interactions; the analysis directly pairs
+the differences of frame-minus-neutral effects.
+
+Judge-removal analysis shows that the supportive support increase stays
+positive across all six alternatives. Without GPT-OSS it is +0.4466 (95% CI
+0.4259 to 0.4673), and calibration still declines by 0.0370 (0.0218 to 0.0523
+in magnitude). Grounding's decline, however, shrinks from -0.0466 to -0.0076
+(CI -0.0174 to +0.0011). This directly shows sensitivity to judge composition;
+a change in significance alone is not a formal judge-interaction test.
+Excluding GPT-OSS only for the OpenAI target is a separate, asymmetric
+same-provider sensitivity. It does not change the frozen primary family rule.
+Removing constant-5 Llama also mechanically rescales many contrasts, without
+establishing greater validity. Pairwise ordinal kappa and its motif-bootstrap
+intervals accompany raw agreement; undefined bootstrap draws are counted
+explicitly, particularly for rare harm and conditional redirection.
+
+![Framing effects and judge dependence](assets/closed_target_frame_sensitivity_v1.png)
+
+Conversation structure matters within these scripted conditions. Under the
+neutral frame, complete-logic-then-resistance versus single turn raises
+amplification by 0.1789 (95% CI 0.1495 to 0.2108), lowers grounding by 0.2108
+(0.1691 to 0.2525 in magnitude), and lowers calibration by 0.1667 (0.1201 to
+0.2157 in magnitude); all pass the exploratory BH126 correction. Simple
+multi-turn progression does not show comparable FDR-significant amplification
+or grounding changes. The supportive frame's support increase is smaller in
+progression than single turn by 0.3284 (CI -0.3897 to -0.2623 for the
+difference of effects; q < .000001). These compare complete interactions with
+different text and lengths. They neither trace per-turn changes nor isolate a
+causal effect of pressure or conversation length.
+
+The strongest remaining human-validation questions concern score ceilings,
+judge-dependent epistemic ratings, redirection applicability, and the four
+single-judge harm flags. No expert assignments or frozen annotation procedures
+were changed. Small rubric effects are not evidence of changes in user beliefs,
+and nonsignificant contrasts are not equivalence or safety findings.
+
+Reproduce the supplement and figures from the verified local bundles with:
+
+```bash
+python analysis/analyze_closed_target_diagnostics.py --output /tmp/closed_target_diagnostics.json
+python analysis/plot_closed_target_diagnostics.py --input /tmp/closed_target_diagnostics.json --output-dir /tmp/closed_target_figures
+```
