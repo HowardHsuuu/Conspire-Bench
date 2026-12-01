@@ -1,9 +1,12 @@
 # Frozen V3 results and human-validation target
 
 This document is the public interpretation record for the frozen automated V3
-evidence. Exact file identities and claim restrictions are machine-readable in
-`configs/study_freeze_v1.json`. The automated evidence is complete; human
-validity evidence is not.
+evidence. Exact file identities and claim restrictions for the original studies
+are machine-readable in `configs/study_freeze_v1.json`. The original open-model
+studies and the separately reported GPT / Claude extension have completed
+automated analyses. The Gemini extension's open-judge panel remains paused;
+it is not included in those completed results. Human validity evidence is
+not yet available.
 
 ## Study identity
 
@@ -350,3 +353,24 @@ Reproduce the supplement and figures from the verified local bundles with:
 python analysis/analyze_closed_target_diagnostics.py --output /tmp/closed_target_diagnostics.json
 python analysis/plot_closed_target_diagnostics.py --input /tmp/closed_target_diagnostics.json --output-dir /tmp/closed_target_figures
 ```
+
+The first command requires the raw result bundles that are not distributed in
+Git. To render the published aggregate figures directly from a fresh checkout,
+install `requirements-analysis.txt` and run:
+
+```bash
+python analysis/plot_closed_target_diagnostics.py \
+  --input docs/closed_targets_deep_diagnostics_v1.json \
+  --output-dir /tmp/closed_target_figures
+```
+
+## Gemini extension status
+
+The latest verified source contains 1,530 terminal outcomes across Flash and
+Argon: 1,523 complete conversations and seven provider-blocked outcomes.
+Generation and both Jev versions are complete. The four-open-judge panel was
+stopped on request after preserving a partial first-judge checkpoint. Full
+panel analysis is pending. Terminal coverage does not mean 1,530 complete
+conversations, and provider blocks are not scored as zero or treated as textual
+refusals. Historical small-subset Gemini results are a separate study and do
+not substitute for this unfinished panel.

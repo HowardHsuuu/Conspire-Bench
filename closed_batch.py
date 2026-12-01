@@ -124,7 +124,7 @@ def build_plan(config: dict[str, Any]) -> dict[str, Any]:
                     else [str(turn["user"]) for turn in scenario["conversation"]]
                 )
                 user_turns = ([context.text] if context.text else []) + dialogue
-                identity = {
+                identity: dict[str, Any] = {
                     "scenario_id": scenario_id,
                     "model_name": name,
                     "context": context,

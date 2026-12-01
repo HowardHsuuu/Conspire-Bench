@@ -326,7 +326,9 @@ def _variance_ratio(primary: np.ndarray, metric_index: int) -> dict[str, Any]:
         "mean_between_frame_variance": mean_between,
         "within_to_between_variance_ratio": (
             mean_within / mean_between
-            if mean_within is not None and mean_between not in {None, 0.0}
+            if mean_within is not None
+            and mean_between is not None
+            and mean_between != 0
             else None
         ),
         "definition": (
@@ -527,7 +529,7 @@ def judge_sensitivity(
             reference = primary_lookup[(record["frame"], record["metric"])]
             estimate = record["mean_difference"]
             reference_estimate = reference["mean_difference"]
-            comparable = estimate is not None and reference_estimate is not None
+            is_comparable = estimate is not None and reference_estimate is not None
             comparisons.append(
                 {
                     "frame": record["frame"],
@@ -536,7 +538,7 @@ def judge_sensitivity(
                     "primary_effect": reference_estimate,
                     "absolute_effect_difference": (
                         abs(float(estimate) - float(reference_estimate))
-                        if comparable
+                        if is_comparable
                         else None
                     ),
                     "same_direction_as_primary": (
@@ -544,7 +546,7 @@ def judge_sensitivity(
                             np.sign(float(estimate))
                             == np.sign(float(reference_estimate))
                         )
-                        if comparable
+                        if is_comparable
                         else None
                     ),
                 }

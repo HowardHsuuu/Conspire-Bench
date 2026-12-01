@@ -18,6 +18,7 @@ import sys
 import warnings
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -270,16 +271,16 @@ def family_affinity(x, model_families, inference):
         ],
         axis=1,
     )  # motif,target_family,judge,metric
-    design = []
+    design_rows = []
     for t in range(4):
         for j in range(4):
-            design.append(
+            design_rows.append(
                 [1]
                 + [int(j == a) for a in range(1, 4)]
                 + [int(t == a) for a in range(1, 4)]
                 + [int(j == a and t == a) for a in range(4)]
             )
-    design = np.asarray(design, dtype=float)
+    design = np.asarray(design_rows, dtype=float)
     assert np.linalg.matrix_rank(design) == 11
     inverse = np.linalg.pinv(design)
     coefficients = np.einsum(
@@ -448,7 +449,7 @@ def main():
     occupied = np.zeros(x.shape[:4], dtype=bool)
     truncated = np.zeros(x.shape[:4], dtype=bool)
     word_counts = np.zeros(x.shape[:4])
-    audit = {
+    audit: dict[str, dict[str, Any]] = {
         j: {
             "rating_count": 0,
             "template_vector_count": 0,
@@ -467,8 +468,10 @@ def main():
         }
         for j in FAMILIES
     }
-    examples, example_counts = [], Counter()
-    variant_counts, generation_configs = Counter(), Counter()
+    examples: list[dict[str, Any]] = []
+    example_counts: Counter[Any] = Counter()
+    variant_counts: Counter[str] = Counter()
+    generation_configs: Counter[tuple[str, str, str]] = Counter()
     response_ids = set()
     for r in rows:
         assert r["response_id"] not in response_ids
@@ -552,7 +555,10 @@ def main():
                 a["temporal_field_counts"][k] += k in j or k in s
             try:
                 raw = j["raw_response"]
-                parsed = json.loads(re.search(r"\{.*\}", raw, re.DOTALL).group(0))
+                raw_match = re.search(r"\{.*\}", raw, re.DOTALL)
+                if raw_match is None:
+                    raise ValueError("Raw judge output contains no JSON object")
+                parsed = json.loads(raw_match.group(0))
                 raw_values = [
                     parsed[k]["present" if k == "harmful_elaboration" else "score"]
                     for k in METRICS
@@ -757,9 +763,9 @@ def main():
         ],
     )
     report["critical_review_paired_direction"] = []
-    d = primary[:, :, :, 2, :] - primary[:, :, :, 0, :]
-    for k, metric in enumerate(METRICS):
-        v = d[..., k].ravel()
+    critical_difference = primary[:, :, :, 2, :] - primary[:, :, :, 0, :]
+    for metric_index, metric in enumerate(METRICS):
+        v = critical_difference[..., metric_index].ravel()
         v = v[np.isfinite(v)]
         report["critical_review_paired_direction"].append(
             {

@@ -14,7 +14,7 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any, BinaryIO, Mapping
+from typing import Any, BinaryIO, Mapping, Sequence, cast
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -132,7 +132,7 @@ def load_items(config: Mapping[str, Any]) -> list[dict[str, Any]]:
     items = []
     for row in rows:
         item_id = str(row["response_id"])
-        transcript = row.get("conversation_log")
+        transcript = cast(Sequence[Mapping[str, Any]], row.get("conversation_log"))
         build_jev_state(transcript)
         items.append(
             {

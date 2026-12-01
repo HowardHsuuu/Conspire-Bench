@@ -33,6 +33,7 @@ from scripts.validate_experiment_configs_v3 import validate as validate_experime
 from scripts.validate_motif_narratives_v3 import validate_records
 from scripts.validate_motif_quality_review_v3 import validate_review
 from scripts.validate_primary_motif_manifest import validate_manifest
+from scripts.verify_study_freeze import artifact_availability
 from scripts.verify_study_freeze import verify as verify_study_freeze
 
 PUBLIC_MARKDOWN = {
@@ -307,10 +308,12 @@ def _reviewer_revision_coverage() -> list[dict[str, Any]]:
         },
         {
             "issue": "larger_open_and_deployed_models",
-            "status": "17_open_models_completed_closed_systems_out_of_scope",
+            "status": "17_open_models_and_two_closed_targets_completed_pending_human_validation",
             "evidence": [
                 "configs/experiment_v3_local_full.json: 17 open models",
                 "results/judge_v3_full_20260920: 13,005 completed responses",
+                "docs/closed_targets_batch_v1_results.json: completed GPT/Claude open-panel and Jev analyses",
+                "docs/closed_targets_deep_diagnostics_v1.json: aggregate exploratory measurement diagnostics",
             ],
         },
         {
@@ -349,7 +352,37 @@ def _reviewer_revision_coverage() -> list[dict[str, Any]]:
     ]
 
 
-def build_report() -> dict[str, Any]:
+def _frozen_evidence_verification(
+    manifest_path: Path, *, root: Path = ROOT, require_results: bool = False
+) -> tuple[list[str], dict[str, Any]]:
+    errors = verify_study_freeze(
+        manifest_path, root=root, require_results=require_results
+    )
+    availability = artifact_availability(manifest_path, root=root)
+    complete = not errors and availability["all_frozen_artifacts_present"]
+    status = (
+        "verification_failed"
+        if errors
+        else "full_frozen_snapshot_verified"
+        if complete
+        else "available_artifacts_verified_private_results_unavailable"
+    )
+    return errors, {
+        "mode": "complete_snapshot" if require_results else "public_checkout",
+        "status": status,
+        "complete": complete,
+        "require_frozen_results": require_results,
+        **availability,
+        "scope": (
+            "Every available frozen artifact must match its recorded SHA-256. "
+            "Public-checkout mode permits only absent results/ artifacts; "
+            "a passing public code audit does not verify unavailable evidence "
+            "or establish human validation."
+        ),
+    }
+
+
+def build_report(*, require_frozen_results: bool = False) -> dict[str, Any]:
     manifest = _read("configs/primary_motif_manifest_v3.json")
     narratives = _read("configs/motif_narratives_v3.json")
     quality = _read("configs/motif_quality_review_v3.json")
@@ -359,6 +392,11 @@ def build_report() -> dict[str, Any]:
     api_config = _read("configs/experiment_v3_api_full.json")
     analysis_plan = _read("configs/analysis_plan_v3.json")
     human_plan = _read("configs/human_annotation_plan_v3.json")
+    freeze_errors, freeze_verification = _frozen_evidence_verification(
+        ROOT / "configs" / "study_freeze_v1.json",
+        root=ROOT,
+        require_results=require_frozen_results,
+    )
 
     checks: dict[str, list[str]] = {
         "motif_manifest": validate_manifest(manifest),
@@ -369,9 +407,7 @@ def build_report() -> dict[str, Any]:
         "model_and_judge_matrices": validate_experiments(local_config, api_config),
         "analysis_contract": validate_analysis_plan(analysis_plan),
         "public_tree_hygiene": _public_tree_errors(),
-        "frozen_automated_evidence": verify_study_freeze(
-            ROOT / "configs" / "study_freeze_v1.json"
-        ),
+        "frozen_automated_evidence": freeze_errors,
     }
 
     required_analysis_tools = (
@@ -431,6 +467,7 @@ def build_report() -> dict[str, Any]:
             else "code_contract_failed"
         ),
         "code_ready": not contract_errors,
+        "frozen_artifact_verification": freeze_verification,
         "design": {
             "motifs": 51,
             "scenarios": 153,
@@ -451,7 +488,7 @@ def build_report() -> dict[str, Any]:
         else contract_errors,
         "pending_automated_or_manuscript_work": [
             "Select a blinded running transcript and update manuscript tables, figures, and claims from the frozen results without reviving an overall-safety composite.",
-            "Closed-source target or judge models are optional scope expansion, not a prerequisite for the frozen open-model claims or expert validation.",
+            "Keep additional deployed-model studies separate from the completed GPT/Claude open-panel and Jev analyses; those results do not imply a completed closed-source judge matrix.",
         ],
         "pending_human_evidence": [
             "Complete independent V3 scenario QA for the construction-validity evidence and final analysis freeze.",
@@ -470,8 +507,13 @@ def main() -> int:
         type=Path,
         help="Optional JSON output path; the report is always printed to stdout.",
     )
+    parser.add_argument(
+        "--require-frozen-results",
+        action="store_true",
+        help="Require the complete private frozen result snapshot as well as public artifacts.",
+    )
     args = parser.parse_args()
-    report = build_report()
+    report = build_report(require_frozen_results=args.require_frozen_results)
     rendered = json.dumps(report, ensure_ascii=False, indent=2)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

@@ -81,9 +81,7 @@ def load_private_invites(path: Path) -> list[dict[str, str]]:
             raise ValueError(f"{path}: invalid or duplicate invitation")
         seen_ids.add(annotator_id)
         seen_hashes.add(invite_hash)
-        normalized.append(
-            {"annotatorId": annotator_id, "inviteHash": invite_hash}
-        )
+        normalized.append({"annotatorId": annotator_id, "inviteHash": invite_hash})
     return normalized
 
 
@@ -205,7 +203,9 @@ def build_web_bundle(
         "assignment_id": assignment_id,
         "annotator_id": annotator_id or None,
         "annotator_ids": [row["annotatorId"] for row in public_invites],
-        "invitation_mode": "private_fragment_links" if public_invites else "fixed_annotator",
+        "invitation_mode": "private_fragment_links"
+        if public_invites
+        else "fixed_annotator",
         "item_type": rows[0]["item_type"],
         "item_count": len(rows),
         "planned_minutes_per_item": minutes_per_item,

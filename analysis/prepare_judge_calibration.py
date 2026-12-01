@@ -126,7 +126,7 @@ def main() -> int:
                 )
             groups[(model, motif, structure)][frame] = row
 
-    selected = []
+    selected: list[dict[str, Any]] = []
     used_motifs: set[str] = set()
     diagnostic_assignment = {family: family for family in FAMILIES}
     for family in FAMILIES:

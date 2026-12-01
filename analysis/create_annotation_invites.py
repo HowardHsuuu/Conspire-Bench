@@ -72,7 +72,7 @@ def _render_html(payload: dict) -> str:
   <main>
     <h1>Private expert invitations</h1>
     <p class="notice"><strong>Researcher copy only.</strong> Do not publish this page or send one expert another expert's link. If only two experts participate, leave expert_03 unused.</p>
-    {''.join(cards)}
+    {"".join(cards)}
   </main>
 </body>
 </html>

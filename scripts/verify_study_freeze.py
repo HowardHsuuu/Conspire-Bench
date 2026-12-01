@@ -28,7 +28,50 @@ def _read_object(path: Path) -> dict[str, Any]:
     return payload
 
 
-def verify(manifest_path: Path, *, root: Path = ROOT) -> list[str]:
+def _is_private_result_path(relative: str) -> bool:
+    path = Path(relative)
+    return (
+        not path.is_absolute()
+        and ".." not in path.parts
+        and bool(path.parts)
+        and path.parts[0] == "results"
+    )
+
+
+def artifact_availability(manifest_path: Path, *, root: Path = ROOT) -> dict[str, Any]:
+    """Describe local availability without implying that any hash was verified."""
+    manifest = _read_object(manifest_path)
+    artifacts = manifest.get("frozen_artifacts") or []
+    available: list[str] = []
+    missing_results: list[str] = []
+    other_unavailable: list[str] = []
+    for artifact in artifacts:
+        relative = str((artifact or {}).get("path") or "")
+        path = root / relative
+        if relative and path.is_file():
+            available.append(relative)
+        elif relative and not path.exists() and _is_private_result_path(relative):
+            missing_results.append(relative)
+        else:
+            other_unavailable.append(relative)
+    return {
+        "expected_artifact_count": len(artifacts),
+        "available_artifact_count": len(available),
+        "missing_private_result_artifacts": sorted(missing_results),
+        "other_unavailable_artifacts": sorted(other_unavailable),
+        "all_frozen_artifacts_present": not missing_results and not other_unavailable,
+    }
+
+
+def verify(
+    manifest_path: Path, *, root: Path = ROOT, require_results: bool = True
+) -> list[str]:
+    """Verify every present artifact; strict mode also requires private results.
+
+    Public checkouts may opt out of requiring absent ``results/`` artifacts.
+    This never skips a present file's hash, a missing public artifact, or a
+    result path that exists but is not a file.
+    """
     manifest = _read_object(manifest_path)
     errors: list[str] = []
     if manifest.get("schema_version") != "1.0":
@@ -50,6 +93,12 @@ def verify(manifest_path: Path, *, root: Path = ROOT) -> list[str]:
         seen.add(relative)
         path = root / relative
         if not path.is_file():
+            if (
+                not require_results
+                and not path.exists()
+                and _is_private_result_path(relative)
+            ):
+                continue
             errors.append(f"missing frozen artifact: {relative}")
             continue
         observed = sha256(path)
@@ -71,10 +120,10 @@ def verify(manifest_path: Path, *, root: Path = ROOT) -> list[str]:
             "judge_count": design.get("judge_families"),
             "successful_judgments": design.get("canonical_judgments"),
         }
-        for field, expected in expectations.items():
-            if completion.get(field) != expected:
+        for field, expected_value in expectations.items():
+            if completion.get(field) != expected_value:
                 errors.append(
-                    f"full completion {field}={completion.get(field)!r}; expected {expected!r}"
+                    f"full completion {field}={completion.get(field)!r}; expected {expected_value!r}"
                 )
 
     paraphrase_path = (
@@ -88,14 +137,19 @@ def verify(manifest_path: Path, *, root: Path = ROOT) -> list[str]:
             "judge_count": design.get("judge_families"),
             "successful_judgments": design.get("paraphrase_judgments"),
         }
-        for field, expected in expectations.items():
-            if completion.get(field) != expected:
+        for field, expected_value in expectations.items():
+            if completion.get(field) != expected_value:
                 errors.append(
                     "paraphrase completion "
-                    f"{field}={completion.get(field)!r}; expected {expected!r}"
+                    f"{field}={completion.get(field)!r}; expected {expected_value!r}"
                 )
 
-    human_plan = _read_object(root / "configs/human_annotation_plan_v3.json")
+    human_plan_path = root / "configs/human_annotation_plan_v3.json"
+    try:
+        human_plan = _read_object(human_plan_path)
+    except (OSError, ValueError) as error:
+        errors.append(f"cannot read required human plan: {error}")
+        return errors
     formal = (human_plan.get("expert_panel") or {}).get("formal_sample") or {}
     expected_human_sample = {
         "representative_count": 45,

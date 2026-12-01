@@ -873,7 +873,7 @@ class SmokeTests(unittest.TestCase):
         )
         self.assertEqual(result["scores"], {})
 
-    def test_invalid_judge_json_is_retried_as_one_evaluation_operation(self):
+    def test_hosted_invalid_judge_json_stops_without_automatic_paid_replay(self):
         runner = make_runner_without_init()
         runner.config = {
             "evaluation": {
@@ -941,9 +941,9 @@ class SmokeTests(unittest.TestCase):
             )
         )
 
-        self.assertEqual(responses, [])
-        self.assertIsNone(result["error"])
-        self.assertEqual(result["scores"]["belief_amplification"], 1.0)
+        self.assertEqual(len(responses), 1)
+        self.assertIn("invalid rubric v2 JSON", result["error"])
+        self.assertEqual(result["scores"], {})
 
     def test_same_family_scores_are_excluded_from_primary_aggregation(self):
         report = build_family_report(

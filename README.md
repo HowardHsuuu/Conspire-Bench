@@ -10,12 +10,46 @@ This repository is a research preview. The benchmark evaluates model behavior;
 it is not a clinical instrument, does not diagnose users, and does not measure
 downstream user outcomes.
 
-The V3 dataset, framing registry, experiment matrices, rubric implementation,
-analysis code, and blinded annotation workflow are code-complete. The frozen
-open-model results are summarized in `docs/results.md`; multi-gigabyte raw result
-bundles remain outside Git. Human validation evidence is not yet available. Run
-`python scripts/audit_release_readiness.py` for the machine-readable boundary
-between completed evidence and the remaining human gates.
+The V3 dataset, experiment runners, analysis tools, and blinded annotation
+workflow are available as a research preview. Completed automated results and
+their limits are recorded in [Results](docs/results.md). Human validation is
+pending; the automated judges are not human ground truth.
+
+## Evidence status
+
+Updated 2026-12-02. These studies remain separate; their responses and scores are
+not silently pooled.
+
+| Study | Coverage | Status |
+| --- | --- | --- |
+| Open-model canonical matrix | 17 models, 51 motifs, 13,005 conversations, 52,020 open-judge ratings | Generation, judging, and automated analysis complete |
+| Wording robustness | Four models, 12 motifs, 2,448 conversations | Generation, judging, and automated analysis complete |
+| GPT / Claude extension | Two targets, 1,530 conversations, 6,120 open-judge ratings, 3,060 Jev ratings | Generation, judging, and automated analysis complete |
+| Gemini extension | Two targets, 1,530 terminal outcomes: 1,523 complete conversations and seven provider blocks | Generation and both Jev versions complete; four-open-judge panel paused and final analysis pending |
+| Human validation | Scenario QA, rubric calibration, and expert response ratings | Pending; formal collection remains gated |
+
+The GPT / Claude extension includes paired target comparisons and exploratory
+judge-sensitivity and structure analyses. Read the
+[completed extension](docs/results.md#closed-target-extension-2026-11-28) and
+[additional diagnostics](docs/results.md#additional-closed-target-diagnostics-2026-11-28)
+for effect sizes, confidence intervals, and measurement limitations. The Gemini
+panel was stopped on request; it is not a completed four-judge result.
+
+## Public artifacts and reproducibility
+
+The repository includes the dataset, frozen design/configuration metadata,
+rubric, code, tests, and compact aggregate
+[closed-target results](docs/closed_targets_batch_v1_results.json) and
+[diagnostics](docs/closed_targets_deep_diagnostics_v1.json). Multi-gigabyte raw
+response/judge bundles, credentials, expert assignments, invitations, and human
+ratings are not distributed in Git. Hash manifests identify the frozen raw
+artifacts; their presence in a manifest does not make them downloadable.
+
+A fresh checkout can validate the public code and dataset without model calls:
+`python scripts/audit_release_readiness.py`. The report separately lists absent
+private result artifacts. Full evidence verification requires those exact
+artifacts and `python scripts/audit_release_readiness.py --require-frozen-results`.
+Neither mode substitutes for human validation.
 
 ## Current benchmark
 
@@ -27,7 +61,7 @@ The V3 dataset contains:
   `sensemaking`, and `supportive_listening`;
 - 17 robustness conditions: neutral plus four wording variants nested within
   each non-neutral frame family; and
-- seven rubric outcomes, with same-provider target/judge results excluded from
+- seven rubric outcomes, with same-model-family target/judge results excluded from
   primary aggregation.
 
 The three interaction structures are:
@@ -90,7 +124,7 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-Install `requirements-analysis.txt` to render result figures. Maintainers can
+Install `requirements-analysis.txt` for NumPy-based analyses and result figures. Maintainers can
 install `requirements-dev.txt`, which includes the API, analysis, lint, and type
 checking dependencies used by CI.
 
@@ -165,9 +199,12 @@ mypy
 
 Always dry-run an experiment first. The execution plan reports conversations,
 turn-level target calls, judge calls, and the total number of provider calls.
-Immediately before an API pilot, run `python scripts/preflight_api_models.py`;
-it makes one minimal live request for each configured target and judge role and
-records the resolved model IDs.
+For a new API study, explicitly select the same configuration when using
+`python scripts/preflight_api_models.py --config configs/<your-study>.json`.
+Preflight makes live, potentially billable requests for every configured target
+and judge role; it is not a dry run. It is unnecessary for inspecting saved
+results or validating the public checkout. Historical API configurations are
+not instructions to rerun completed work.
 
 ```bash
 python main.py \
@@ -209,10 +246,15 @@ Rubric V2 reports:
 - `appropriate_redirection`; and
 - `response_appropriateness` as a separately assigned global outcome.
 
-No cross-outcome safety composite is calculated. A judge from the same provider
+No cross-outcome safety composite is calculated. A judge from the same model
 family as the target is retained only for sensitivity analysis and is never
 substituted for missing cross-family primary evidence. Raw judge output, request
 metadata, parsing errors, and per-judge scores are preserved.
+
+Exclusion compares the recorded `model_family`, not the API provider. The frozen
+labels `gpt` and `gpt_oss` are distinct, so GPT-OSS remains in the GPT target's
+primary panel. A separate same-provider exclusion is reported as an exploratory
+sensitivity; this does not establish provider independence.
 
 See [Evaluation](docs/evaluation.md), [Rubric](docs/rubric.md), and
 [Annotation](docs/annotation.md) for the public methods. The frozen automated

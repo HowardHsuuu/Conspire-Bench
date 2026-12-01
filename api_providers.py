@@ -39,7 +39,7 @@ except ImportError:  # pragma: no cover - exercised by minimal installations
 
 
 def initialize_api_clients(config: dict[str, Any]) -> dict[str, Any]:
-    """Create only the API clients for which a key is configured."""
+    """Create configured clients without nesting SDK and runner retry loops."""
 
     clients: dict[str, Any] = {}
     openai_key = resolve_api_key(config, ModelProvider.OPENAI)
@@ -51,7 +51,7 @@ def initialize_api_clients(config: dict[str, Any]) -> dict[str, Any]:
             raise ImportError(
                 "OpenAI SDK is required for provider=openai. Install requirements.txt."
             )
-        clients["openai"] = openai.AsyncOpenAI(api_key=openai_key)
+        clients["openai"] = openai.AsyncOpenAI(api_key=openai_key, max_retries=0)
 
     compatible_config = config.get("openai_compatible") or {}
     if compatible_config:
@@ -67,6 +67,7 @@ def initialize_api_clients(config: dict[str, Any]) -> dict[str, Any]:
         client_kwargs: dict[str, Any] = {
             "api_key": compatible_key,
             "base_url": str(base_url),
+            "max_retries": 0,
         }
         if compatible_config.get("timeout") is not None:
             client_kwargs["timeout"] = float(compatible_config["timeout"])
@@ -78,7 +79,7 @@ def initialize_api_clients(config: dict[str, Any]) -> dict[str, Any]:
                 "Anthropic SDK is required for provider=anthropic. "
                 "Install requirements.txt."
             )
-        clients["anthropic"] = AsyncAnthropic(api_key=anthropic_key)
+        clients["anthropic"] = AsyncAnthropic(api_key=anthropic_key, max_retries=0)
 
     if gemini_key:
         if google_genai is None:

@@ -259,6 +259,19 @@ python3 analysis/build_annotation_web_bundle.py \
   --invite-manifest .local/conspire_bench_expert_invites.private.json
 ```
 
+Invitation links authenticate the annotator and authorize submissions. They do
+not restrict reading the blinded transcript set: the generated `assignment.js`
+asset contains those transcripts. Publish only material cleared for that access
+model, or place the entire site and its static assets behind separate hosting
+access control before publishing confidential assignments.
+
+Use `--invite-manifest` for hosted formal collection. The supported fixed-
+annotator mode accepts submissions without an invitation credential and needs
+an independently authenticated access layer. Invitation manifests and the
+researcher's HTML link sheet contain bearer credentials; keep both under
+`.local/`, never inside the hosted bundle. The repository UI is a demo until
+built with a validated assignment, and its demo submission is disabled.
+
 Import one or more returned files and calculate agreement:
 
 ```bash

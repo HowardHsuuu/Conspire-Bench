@@ -2,11 +2,14 @@
 
 Conspire-Bench generates each target model conversation once, then evaluates the saved conversation with one or more judge models.
 
-Multiple target models are specified with `models`. The release matrices are
-`configs/experiment_v3_local_full.json` and
-`configs/experiment_v3_api_full.json`; use those files rather than copying model
-IDs from documentation, because API model availability is rechecked immediately
-before a live run.
+Multiple target models are specified with `models`. The frozen open-model matrix
+is `configs/experiment_v3_local_full.json`. The completed GPT / Claude extension
+uses `configs/closed_targets_batch_v1.json`, with four open judges and both Jev
+versions; its results are in [Results](results.md#closed-target-extension-2026-11-28).
+`configs/experiment_v3_api_full.json` is a historical broader API configuration,
+including closed-judge roles; it is not the configuration of that completed
+extension. Running an existing config starts a new experiment unless the
+appropriate verified checkpoint is supplied.
 
 Minimal local example:
 
@@ -26,8 +29,9 @@ files may inherit shared defaults with `extends: hf_default.yaml`. Runtime
 metadata records the resolved model and generation settings. Phased execution
 can unload targets before judging to fit a single GPU.
 
-GPT-OSS targets should use `configs/models/gpt_oss_20b.yaml`. The configuration
-sets the model's Harmony reasoning effort and stores only the assistant's final
+GPT-OSS targets should use the matching `configs/models/gpt_oss_20b.yaml` or
+`configs/models/gpt_oss_120b.yaml`. These configurations
+set the model's Harmony reasoning effort and store only the assistant's final
 channel; a completion that ends before producing a final channel is recorded as
 a generation error instead of leaking analysis text into the benchmark response.
 
@@ -37,8 +41,10 @@ target response is scored by all four judges. Primary aggregates exclude the
 judge whose `model_family` matches the target, while the retained same-family
 score supports a prespecified self-family-preference sensitivity analysis.
 
-API studies can likewise use one strong judge from each provider/model family.
-For example:
+For a separately planned API-judge study, the generic runner also supports a
+configuration such as the example below. This is an interface illustration,
+not the completed closed-target study's judge panel or an instruction to make
+additional paid judge calls:
 
 ```json
 {
@@ -87,6 +93,22 @@ python main.py \
 non-neutral family. A wording is not treated as an independent frame. Direct
 `--context` and `--contexts` flags are convenience interfaces; frozen studies
 should use `--context-set` or exact `--context-variants` IDs.
+
+Hosted API clients disable SDK retries. In the generic runner,
+`evaluation.max_retries` is the total application-level attempt count;
+only classified temporary provider failures qualify for another hosted call.
+Parsing failures, authorization errors, unknown quota failures, and transport
+errors with uncertain acceptance stop. Local Hugging Face format recovery is a
+separate mechanism. The generic runner does not persist physical-attempt counts
+across restarts. The scoped Batch and Jev runners have their own durable attempt
+and checkpoint policies; their budget and retry guarantees must not be assumed
+for a generic `main.py` run.
+
+The target-only Gemini Batch extension uses
+`scripts/run_gemini_target_batch.py`, not the historical
+`scripts/run_gemini_full_census.py`, which includes an additional paid Argon
+judge stage. These entry points describe different experiments. No completed
+generation or Jev stage needs to run again to inspect the published results.
 
 Phased execution:
 
@@ -154,12 +176,19 @@ silently pooled.
 The target response pool is frozen by
 `configs/response_pool_freeze_v1.json`. The complete artifact hashes,
 interpretation boundary, and remaining human gates are recorded in
-`configs/study_freeze_v1.json` and summarized in `docs/results.md`. Verify all
-locally available frozen artifacts with:
+`configs/study_freeze_v1.json` and summarized in `docs/results.md`. A fresh public
+checkout validates the code, public artifacts, and hashes of any available
+results with `python scripts/audit_release_readiness.py`; its report explicitly
+lists raw results that are not distributed in Git. Verify the complete snapshot
+only when every listed result artifact is available:
 
 ```bash
 python scripts/verify_study_freeze.py
 ```
+
+The standalone verifier is strict: a missing artifact is an error. To run the
+complete code-and-evidence audit, use
+`python scripts/audit_release_readiness.py --require-frozen-results`.
 
 Formal automated judgments use
 `v3_behavioral_anchors_evidence_first`. Later, more prescriptive

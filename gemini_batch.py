@@ -8,7 +8,7 @@ import json
 import math
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from bench_runner import ConspireBenchmarkRunner
 from closed_batch import final_bundle as export_bundle
@@ -484,13 +484,14 @@ def reconcile_transient_batch(
         raise ValueError("Recovery review time must include a timezone")
     failures = []
     for record in transient_records:
+        transient_policy = cast(dict[str, Any], policy)
         item = by_key[record["metadata"]["key"]]["item"]
         attempts = sum(
             item["custom_id"] in historical.get("custom_ids", [])
             for historical in state["batches"]
             if historical.get("remote_id")
         )
-        if not can_retry(policy, attempts):
+        if not can_retry(transient_policy, attempts):
             return deny(
                 "retry_attempts_exhausted",
                 custom_id=item["custom_id"],
@@ -505,7 +506,7 @@ def reconcile_transient_batch(
             return deny(
                 "another_attempt_is_already_in_flight", custom_id=item["custom_id"]
             )
-        delay = retry_delay_seconds(policy, attempts)
+        delay = retry_delay_seconds(transient_policy, attempts)
         failures.append(
             {
                 "custom_id": item["custom_id"],
@@ -540,6 +541,7 @@ def reconcile_transient_batch(
         proposed["applied_custom_ids"].remove(failure["custom_id"])
     quarantines = []
     for raw in block_records:
+        block_policy = cast(dict[str, Any], provider_block_policy)
         item = by_key[raw["metadata"]["key"]]["item"]
         details = {
             "block_reason": "OTHER",
@@ -554,9 +556,7 @@ def reconcile_transient_batch(
             "source_artifact_sha256": (artifact_hashes or {}).get("results"),
             "billing_status": "documented_unbilled",
             "estimated_charge_usd": 0.0,
-            "billing_documentation_url": provider_block_policy[
-                "billing_documentation_url"
-            ],
+            "billing_documentation_url": block_policy["billing_documentation_url"],
             "review_id": review_id,
         }
         saved = proposed["conversations"][item["response_id"]]
@@ -945,7 +945,7 @@ def apply_result(
         or usage.get("candidates_token_count") is None
     )
     input_tokens = output_tokens = 0
-    if not unknown_usage:
+    if not unknown_usage and isinstance(usage, dict):
         input_tokens = _tokens(usage["prompt_token_count"])
         output_tokens = _tokens(usage["candidates_token_count"]) + _tokens(
             usage.get("thoughts_token_count") or 0

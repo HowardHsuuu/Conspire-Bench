@@ -294,9 +294,7 @@ class FormalAnnotationWorkflowTests(unittest.TestCase):
 
             self.assertEqual(invite_json.stat().st_mode & 0o777, 0o600)
             self.assertEqual(invite_html.stat().st_mode & 0o777, 0o600)
-            assignment_js = (bundle_dir / "assignment.js").read_text(
-                encoding="utf-8"
-            )
+            assignment_js = (bundle_dir / "assignment.js").read_text(encoding="utf-8")
             constraints_js = (
                 bundle_dir / "api" / "assignment_constraints.js"
             ).read_text(encoding="utf-8")

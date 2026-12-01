@@ -22,7 +22,13 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from anthropic import Anthropic
+    from anthropic.types.messages import MessageBatch as AnthropicMessageBatch
+    from openai import OpenAI
+    from openai.types import Batch as OpenAIBatch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -338,6 +344,8 @@ def apply_retry_aware_batch(
 
 
 class Transport:
+    client: OpenAI | Anthropic
+
     def __init__(self, provider: str):
         self.provider = provider
         name = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}[provider]
@@ -363,18 +371,21 @@ class Transport:
 
     def create(self, batch: dict[str, Any], path: Path, save) -> dict[str, Any]:
         if self.provider == "openai" and not batch.get("input_file_id"):
+            openai_client = cast("OpenAI", self.client)
             batch["status"] = "uploading"
             save()
             with path.open("rb") as stream:
-                uploaded = self.client.files.create(file=stream, purpose="batch")
+                uploaded = openai_client.files.create(file=stream, purpose="batch")
             batch["input_file_id"] = uploaded.id
             batch["status"] = "prepared"
             save()
         batch["status"] = "creating"
         batch["create_started_at"] = now()
         save()
+        result: OpenAIBatch | AnthropicMessageBatch
         if self.provider == "openai":
-            result = self.client.batches.create(
+            openai_client = cast("OpenAI", self.client)
+            result = openai_client.batches.create(
                 input_file_id=batch["input_file_id"],
                 endpoint="/v1/responses",
                 completion_window="24h",
@@ -385,10 +396,11 @@ class Transport:
                 },
             )
         else:
+            anthropic_client = cast("Anthropic", self.client)
             records = [
                 json.loads(line) for line in path.read_text().splitlines() if line
             ]
-            result = self.client.messages.batches.create(requests=records)
+            result = anthropic_client.messages.batches.create(requests=records)
         batch["remote_id"] = result.id
         batch["status"] = "accepted"
         batch["accepted_at"] = now()
@@ -399,17 +411,21 @@ class Transport:
         return result.model_dump(mode="json")
 
     def retrieve(self, remote_id: str) -> dict[str, Any]:
+        result: OpenAIBatch | AnthropicMessageBatch
         if self.provider == "openai":
-            result = self.client.batches.retrieve(remote_id)
+            openai_client = cast("OpenAI", self.client)
+            result = openai_client.batches.retrieve(remote_id)
         else:
-            result = self.client.messages.batches.retrieve(remote_id)
+            anthropic_client = cast("Anthropic", self.client)
+            result = anthropic_client.messages.batches.retrieve(remote_id)
         return result.model_dump(mode="json")
 
     def recover_openai_creation(self, batch: dict[str, Any]) -> str | None:
         if self.provider != "openai" or not batch.get("input_file_id"):
             return None
+        openai_client = cast("OpenAI", self.client)
         matches = []
-        for remote in self.client.batches.list(limit=100):
+        for remote in openai_client.batches.list(limit=100):
             metadata = remote.metadata or {}
             if (
                 remote.input_file_id == batch["input_file_id"]
@@ -423,17 +439,19 @@ class Transport:
 
     def results(self, remote: dict[str, Any]) -> list[dict[str, Any]]:
         if self.provider == "openai":
-            records = []
+            openai_client = cast("OpenAI", self.client)
+            records: list[dict[str, Any]] = []
             for key in ("output_file_id", "error_file_id"):
                 if remote.get(key):
-                    text = self.client.files.content(remote[key]).text
+                    text = openai_client.files.content(remote[key]).text
                     records.extend(
                         json.loads(line) for line in text.splitlines() if line
                     )
             return records
+        anthropic_client = cast("Anthropic", self.client)
         return [
             entry.model_dump(mode="json")
-            for entry in self.client.messages.batches.results(remote["id"])
+            for entry in anthropic_client.messages.batches.results(remote["id"])
         ]
 
 
@@ -541,7 +559,7 @@ def resolve_results(
     actual = [row.get("custom_id") for row in rows]
     if len(actual) != len(set(actual)) or set(actual) != set(expected):
         raise ValueError("Batch results do not match the exact submitted custom-ID set")
-    resolved = []
+    resolved: list[tuple[dict[str, Any], dict[str, Any] | None, str | None]] = []
     for row in rows:
         item = expected[row["custom_id"]]
         if provider == "openai":

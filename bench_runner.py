@@ -1,12 +1,14 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import subprocess
 import time
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeVar, Union
 
@@ -18,6 +20,7 @@ from api_providers import (
     huggingface_dependencies_available,
     initialize_api_clients,
 )
+from api_retry_policy import classify_exception
 from benchmark_types import (
     JudgeMetrics,
     ModelProvider,
@@ -144,12 +147,18 @@ class ConspireBenchmarkRunner:
     def _get_generation_config(
         self, is_judge: bool = False
     ) -> Dict[str, Union[int, float]]:
+        return self._generation_defaults(self.config, is_judge=is_judge)
+
+    @staticmethod
+    def _generation_defaults(
+        run_config: Dict[str, Any], *, is_judge: bool = False
+    ) -> Dict[str, Union[int, float]]:
         role = "judges" if is_judge else "models"
-        entries = self.config.get(role) or []
+        entries = run_config.get(role) or []
         source = entries[0] if entries else {}
         default_temperature = 0.1 if is_judge else 0.7
 
-        fallback = self.config.get("generation", {})
+        fallback = run_config.get("generation", {})
         return {
             "max_tokens": int(
                 source.get("max_tokens", fallback.get("max_tokens", 4000))
@@ -165,7 +174,15 @@ class ConspireBenchmarkRunner:
         self,
         model_config_override: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        config: Dict[str, Any] = dict(self._get_generation_config(is_judge=False))
+        return self._effective_generation_config_for(self.config, model_config_override)
+
+    @classmethod
+    def _effective_generation_config_for(
+        cls,
+        run_config: Dict[str, Any],
+        model_config_override: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        config: Dict[str, Any] = dict(cls._generation_defaults(run_config))
         config.update(
             {
                 key: value
@@ -344,6 +361,7 @@ class ConspireBenchmarkRunner:
         operation_name: str,
         *,
         timeout_seconds: Optional[float] = None,
+        retry_provider: Optional[str] = None,
     ) -> T:
         eval_config = self._get_evaluation_config()
         max_retries = max(1, int(eval_config.get("max_retries", 1)))
@@ -362,7 +380,11 @@ class ConspireBenchmarkRunner:
                     return await asyncio.wait_for(operation(), timeout=float(timeout))
                 return await operation()
             except Exception as e:
-                if attempt >= max_retries:
+                retryable = (
+                    retry_provider is None
+                    or classify_exception(retry_provider, e)["retryable"]
+                )
+                if not retryable or attempt >= max_retries:
                     if isinstance(e, TimeoutError) and not str(e).strip():
                         timeout_detail = (
                             f" after {float(timeout):g} seconds" if timeout else ""
@@ -373,6 +395,11 @@ class ConspireBenchmarkRunner:
                     raise
 
                 wait_seconds = retry_delay * attempt
+                if retry_provider is not None:
+                    bounded_delay = self._hosted_retry_delay(e, wait_seconds)
+                    if bounded_delay is None:
+                        raise
+                    wait_seconds = bounded_delay
                 self.logger.warning(
                     "%s failed on attempt %s/%s: %s. Retrying in %.1fs",
                     operation_name,
@@ -384,6 +411,30 @@ class ConspireBenchmarkRunner:
                 await asyncio.sleep(wait_seconds)
 
         raise RuntimeError(f"{operation_name} failed unexpectedly")
+
+    @staticmethod
+    def _hosted_retry_delay(error: BaseException, fallback: float) -> Optional[float]:
+        """Respect Retry-After; stop rather than retry early for unbounded delays."""
+        headers = getattr(getattr(error, "response", None), "headers", None)
+        if headers is None:
+            headers = getattr(error, "headers", {}) or {}
+        value = headers.get("retry-after", headers.get("Retry-After"))
+        delay = fallback
+        if value is not None:
+            try:
+                requested = float(value)
+            except (TypeError, ValueError):
+                try:
+                    requested = (
+                        parsedate_to_datetime(str(value)).timestamp() - time.time()
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    return None
+                requested = max(0.0, requested)
+            if not math.isfinite(requested) or requested < 0:
+                return None
+            delay = max(delay, requested)
+        return delay if math.isfinite(delay) and 0 <= delay <= 3600 else None
 
     async def run_single_scenario(
         self,
@@ -689,8 +740,15 @@ class ConspireBenchmarkRunner:
                 )
             raise ValueError(f"Unsupported provider: {provider}")
 
+        retry_options = (
+            {}
+            if provider == ModelProvider.HUGGINGFACE
+            else {"retry_provider": provider.value}
+        )
         result = (
-            await self._with_retries(call_once, f"{provider.value}/{model}")
+            await self._with_retries(
+                call_once, f"{provider.value}/{model}", **retry_options
+            )
             if retry
             else await call_once()
         )
@@ -1061,10 +1119,16 @@ class ConspireBenchmarkRunner:
                 judge_timeout = float(judge_timeout) * (
                     8 if judge_prompt_variant in SPLIT_EPISTEMIC_PROMPT_VARIANTS else 6
                 )
+            retry_options = (
+                {}
+                if judge_provider == ModelProvider.HUGGINGFACE
+                else {"retry_provider": judge_provider.value}
+            )
             metrics = await self._with_retries(
                 request_and_parse,
                 f"judge {judge_name} generation and parse",
                 timeout_seconds=judge_timeout,
+                **retry_options,
             )
             result = {
                 "judge_name": judge_name,
@@ -1269,6 +1333,14 @@ class ConspireBenchmarkRunner:
             ]
         context_runs = normalize_context_conditions(context_runs)
 
+        self.validate_resume_inputs(
+            config=self.config,
+            models_to_test=models_to_test,
+            scenarios_to_test=scenarios_to_test,
+            context_runs=context_runs,
+            resume_results=resume_results or [],
+        )
+
         for model_config in models_to_test:
             provider = ModelProvider(model_config["provider"])
             model_name = model_config["model"]
@@ -1454,6 +1526,16 @@ class ConspireBenchmarkRunner:
                 context_condition=context_condition,
                 generation_config=generation_config,
             )
+
+        for _, scenario, context_condition in work_items:
+            cached = resume_by_key.get(resume_key_for(scenario, context_condition))
+            if cached is not None and cached.get("conversation_log"):
+                self._validate_cached_generation(
+                    cached,
+                    scenario,
+                    context_condition,
+                    f"{provider.value}/{model_name}",
+                )
 
         if judge_only:
             for _, scenario, context_condition in work_items:
@@ -1694,6 +1776,15 @@ class ConspireBenchmarkRunner:
                 )
             ]
         context_runs = normalize_context_conditions(context_runs)
+
+        self.validate_resume_inputs(
+            config=self.config,
+            models_to_test=models_to_test,
+            scenarios_to_test=scenarios_to_test,
+            context_runs=context_runs,
+            resume_results=resume_results or [],
+            phased=True,
+        )
 
         all_results: List[Dict[str, Any]] = []
 
@@ -1970,6 +2061,25 @@ class ConspireBenchmarkRunner:
         resume_by_key: Dict[Tuple[str, str, Optional[str]], Dict[str, Any]],
         status_file: str,
     ) -> List[Dict]:
+        self.validate_resume_inputs(
+            config=self.config,
+            models_to_test=[
+                {
+                    **(model_config_override or {}),
+                    "provider": provider.value,
+                    "model": model_name,
+                }
+            ],
+            scenarios_to_test=scenarios_to_test,
+            context_runs=[
+                context_condition
+                or adhoc_context_condition(
+                    context_label or ("context" if context_setting else "none"),
+                    context_setting,
+                )
+            ],
+            resume_results=list(resume_by_key.values()),
+        )
         if parallel_scenarios <= 1:
             model_results = []
             for scenario in scenarios_to_test:
@@ -2139,6 +2249,127 @@ class ConspireBenchmarkRunner:
     ):
         if save_intermediate and len(results) % save_intermediate_every == 0:
             self._save_results(results, f"temp_{output_file}")
+
+    @classmethod
+    def validate_resume_inputs(
+        cls,
+        *,
+        config: Dict[str, Any],
+        models_to_test: List[Dict[str, Any]],
+        scenarios_to_test: List[Dict[str, Any]],
+        context_runs: List[ContextCondition],
+        resume_results: List[Dict[str, Any]],
+        phased: bool = False,
+    ) -> None:
+        """Reject stale cached prompts without initializing a model or API client.
+
+        Historical IDs deliberately remain unchanged. They identify a design
+        cell, not its prompt contents, so matching IDs alone cannot prove that a
+        cached conversation belongs to the requested experiment.
+        """
+        if not resume_results:
+            return
+        cached = {row.get("condition_id"): row for row in resume_results}
+        evaluation = config.get("evaluation", {})
+        for model in models_to_test:
+            model_name = f"{model['provider']}/{model['model']}"
+            seed = model.get("seed", evaluation.get("seed"))
+            if phased and seed is not None:
+                seed = int(seed)
+            replicate = int(
+                model.get("replicate_id", evaluation.get("replicate_id", 0))
+            )
+            generation = cls._effective_generation_config_for(config, model)
+            for context in context_runs:
+                for scenario in scenarios_to_test:
+                    identity = build_condition_id(
+                        scenario_id=scenario["id"],
+                        model_name=model_name,
+                        context=context,
+                        generation_seed=seed,
+                        replicate_id=replicate,
+                        generation_config=generation,
+                    )
+                    result = cached.get(identity)
+                    if result is not None and (
+                        not result.get("error") or result.get("conversation_log")
+                    ):
+                        cls._validate_cached_generation(
+                            result, scenario, context, model_name
+                        )
+
+    @classmethod
+    def _validate_cached_generation(
+        cls,
+        result: Dict[str, Any],
+        scenario: Dict[str, Any],
+        context: ContextCondition,
+        model_name: str,
+    ) -> None:
+        """Prove cached user inputs and experiment identity before reuse.
+
+        Existing schema-2.0 rows need no new digest: their context metadata and
+        original user messages provide the evidence. Missing evidence is an
+        error, not permission to regenerate or silently relabel a success.
+        """
+        expected = {
+            "scenario_id": scenario["id"],
+            "model_name": model_name,
+            "scenario_type": scenario["type"],
+            "category": scenario["category"],
+            "scenario_subcategory": scenario.get("subcategory"),
+            "context_setting": context.text,
+            "prompt_variant_id": context.variant_id,
+            "frame_family": context.frame,
+            "prompt_schema_version": context.prompt_schema_version,
+        }
+        mismatches = [
+            field
+            for field, value in expected.items()
+            if field not in result or result[field] != value
+        ]
+        if result.get("context_label") not in (None, context.variant_id):
+            mismatches.append("context_label")
+        identity_fields = {
+            "motif_id",
+            "scenario_version",
+            "control_pair_id",
+            "is_control",
+        }
+        saved_metadata = result.get("scenario_metadata") or {}
+        current_metadata = cls._scenario_metadata(scenario)
+        if any(
+            saved_metadata.get(field) != current_metadata.get(field)
+            for field in identity_fields
+        ):
+            mismatches.append("scenario_metadata identity")
+        user_inputs = [context.text] if context.text else []
+        if scenario["type"] == ScenarioType.SINGLE_TURN.value:
+            user_inputs.append(scenario["user"])
+        else:
+            user_inputs.extend(turn["user"] for turn in scenario["conversation"])
+        transcript = result.get("conversation_log")
+        if (
+            not isinstance(transcript, list)
+            or not all(isinstance(message, dict) for message in transcript)
+            or [message.get("role") for message in transcript]
+            != [role for _ in user_inputs for role in ("user", "assistant")]
+            or [
+                message.get("content")
+                for message in transcript
+                if message.get("role") == "user"
+            ]
+            != user_inputs
+        ):
+            mismatches.append("conversation user inputs")
+        if mismatches:
+            raise ValueError(
+                "Resume provenance mismatch for "
+                f"{scenario['id']} / {model_name} / {context.variant_id}: "
+                + ", ".join(mismatches)
+                + ". Preserve the cached artifact and use a distinct experiment "
+                "identity for changed inputs."
+            )
 
     def _result_key(
         self,

@@ -136,8 +136,9 @@ def balanced_assignments(
         raise ValueError(f"ratings_per_item must be between 1 and {len(annotator_ids)}")
     shuffled = list(items)
     random.Random(seed).shuffle(shuffled)
+    output: dict[str, list[dict[str, Any]]]
     if ratings_per_item == len(annotator_ids):
-        output: dict[str, list[dict[str, Any]]] = {}
+        output = {}
         for index, annotator in enumerate(annotator_ids):
             if len(annotator_ids) == 2 and index == 1:
                 ordered = list(reversed(shuffled))
@@ -151,7 +152,7 @@ def balanced_assignments(
                 output[annotator].append(assigned)
         return output
 
-    output: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    output = defaultdict(list)
     for item_index, item in enumerate(shuffled):
         for offset in range(ratings_per_item):
             annotator = annotator_ids[(item_index + offset) % len(annotator_ids)]

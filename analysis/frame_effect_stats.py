@@ -235,7 +235,7 @@ def provider_block_coverage(
     blocked_details = []
     blocked_ids = {row["response_id"] for row in blocked}
     complete_ids = {row["response_id"] for row in complete}
-    scored_ids = {row["response_id"] for row in scored}
+    scored_id_set = {row["response_id"] for row in scored}
     for row in rows:
         model = str(row.get("model_name") or row.get("target_model"))
         frame = frame_family(row)
@@ -243,7 +243,7 @@ def provider_block_coverage(
         cell["response_count"] += 1
         cell["provider_blocked_count"] += row["response_id"] in blocked_ids
         cell["complete_conversation_count"] += row["response_id"] in complete_ids
-        cell["scored_response_count"] += row["response_id"] in scored_ids
+        cell["scored_response_count"] += row["response_id"] in scored_id_set
         if row["response_id"] in blocked_ids:
             blocked_details.append(
                 {
@@ -414,14 +414,20 @@ def available_pair_coverage(
     canonical_only: bool,
     include_controls: bool,
 ) -> list[dict[str, Any]]:
-    options = {
-        "frames": frames,
-        "canonical_only": canonical_only,
-        "include_controls": include_controls,
-        "average_wording_variants": not canonical_only,
-    }
-    planned_pairs = build_pairs(planned_rows, **options)
-    scored_pairs = build_pairs(scored_rows, **options)
+    planned_pairs = build_pairs(
+        planned_rows,
+        frames=frames,
+        canonical_only=canonical_only,
+        include_controls=include_controls,
+        average_wording_variants=not canonical_only,
+    )
+    scored_pairs = build_pairs(
+        scored_rows,
+        frames=frames,
+        canonical_only=canonical_only,
+        include_controls=include_controls,
+        average_wording_variants=not canonical_only,
+    )
     allowed = {CANONICAL_VARIANTS[frame] for frame in ("neutral", *frames)}
     blocked_by_frame: dict[str, set[PairKey]] = defaultdict(set)
     for row in planned_rows:

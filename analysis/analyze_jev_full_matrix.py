@@ -407,7 +407,7 @@ def family_stratified_agreement(
     grouped: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for row in panel_rows:
         grouped[target_family(row)].append(row)
-    output = {}
+    output: dict[str, dict[str, dict[str, Any]]] = {}
     for model in models:
         output[model] = {}
         for family, rows in sorted(grouped.items()):
@@ -429,8 +429,8 @@ def version_stability(
         raise ValueError("version stability requires exactly two pinned models")
     dimensions = {}
     for dimension in (*SCORE_DIMENSIONS, "appropriate_redirection"):
-        left = []
-        right = []
+        left: list[float] = []
+        right: list[float] = []
         for row in panel_rows:
             response_id = str(row["response_id"])
             for destination, model in ((left, models[0]), (right, models[1])):

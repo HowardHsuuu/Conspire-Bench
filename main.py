@@ -81,7 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument(
         "--max-per-category",
-        type=int,
+        type=_positive_int,
         default=None,
         help="Limit scenarios per category",
     )
@@ -203,13 +203,24 @@ def load_dataset(path: Optional[str] = None) -> dict:
     return load_benchmark_dataset(dataset_path)
 
 
-def _required_api_providers(config: dict) -> list[str]:
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
+
+
+def _required_api_providers(
+    config: dict, execution_mode: str = "standard"
+) -> list[str]:
     providers = []
-    for judge in config.get("judges", []) or []:
+    judges = [] if execution_mode == "generation-only" else config.get("judges", [])
+    models = [] if execution_mode == "judge-only" else config.get("models", [])
+    for judge in judges or []:
         provider = judge.get("provider")
         if provider in API_KEY_ENV_VARS and provider not in providers:
             providers.append(provider)
-    for model in config.get("models", []) or []:
+    for model in models or []:
         provider = model.get("provider")
         if provider in API_KEY_ENV_VARS and provider not in providers:
             providers.append(provider)
@@ -583,6 +594,21 @@ async def run_benchmark_async(
     print(f"Categories: {args.categories or 'all'}")
     print(f"Types: {args.types or 'all'}")
 
+    resume_results = _load_resume_results(args.resume_from)
+    ConspireBenchmarkRunner.validate_resume_inputs(
+        config=load_config(args.config),
+        models_to_test=model_configs,
+        scenarios_to_test=_filter_dataset_scenarios(
+            load_dataset(args.dataset),
+            args.categories,
+            scenario_types,
+            args.max_per_category,
+            args.scenario_ids,
+        ),
+        context_runs=context_runs,
+        resume_results=resume_results,
+        phased=args.execution_mode != "standard",
+    )
     runner = ConspireBenchmarkRunner(
         config_path=args.config,
         dataset_path=args.dataset,
@@ -597,7 +623,7 @@ async def run_benchmark_async(
         "context_setting": context_runs[0].text,
         "context_label": context_runs[0].variant_id,
         "context_runs": context_runs,
-        "resume_results": _load_resume_results(args.resume_from),
+        "resume_results": resume_results,
         "status_file": args.status_file,
     }
     if args.execution_mode in {"phased", "generation-only", "judge-only"}:
@@ -614,15 +640,20 @@ async def run_benchmark_async(
     print_results_summary(results)
     print(f"\nFull results saved to: {results_dir}/{args.output}")
 
-    analysis_file = args.output.replace(".json", "_analysis.txt")
-    analysis_path = f"{results_dir}/{analysis_file}"
-    write_analysis(results, analysis_path)
+    write_analysis(results, str(_analysis_output_path(results_dir, args.output)))
+
+
+def _analysis_output_path(results_dir: str, output_file: str) -> Path:
+    """Keep the text summary distinct for JSON, uppercase, or suffixless names."""
+    output = Path(results_dir) / output_file
+    return output.with_name(f"{output.stem}_analysis.txt")
 
 
 def validate_setup(
     config_path=None,
     dataset_path: Optional[str] = None,
     check_api_keys: bool = True,
+    execution_mode: str = "standard",
 ):
     print("Validating setup...")
     if config_path and not Path(config_path).exists():
@@ -675,7 +706,7 @@ def validate_setup(
                         )
                         return False
 
-            required_providers = _required_api_providers(config)
+            required_providers = _required_api_providers(config, execution_mode)
             if check_api_keys:
                 missing_keys = []
                 for provider in required_providers:
@@ -708,12 +739,19 @@ def cli(argv: Optional[List[str]] = None) -> int:
     temp_parser.add_argument("--dataset", type=str, default=DEFAULT_DATASET_PATH)
     temp_parser.add_argument("--dry-run", action="store_true")
     temp_parser.add_argument("--validate-only", action="store_true")
+    temp_parser.add_argument("--max-per-category", type=_positive_int)
+    temp_parser.add_argument(
+        "--execution-mode",
+        choices=["standard", "phased", "generation-only", "judge-only"],
+        default="standard",
+    )
     temp_args, _ = temp_parser.parse_known_args(argv)
 
     if temp_args.config and not validate_setup(
         temp_args.config,
         dataset_path=temp_args.dataset,
         check_api_keys=not (temp_args.dry_run or temp_args.validate_only),
+        execution_mode=temp_args.execution_mode,
     ):
         return 1
 

@@ -59,8 +59,7 @@ def validate_source(path: Path, *, expected_sha256: str) -> dict[str, Any]:
     response_ids = [str(row.get("response_id") or "") for row in rows]
     scenario_ids = {str(row.get("scenario_id") or "") for row in rows}
     motif_ids = {
-        str((row.get("scenario_metadata") or {}).get("motif_id") or "")
-        for row in rows
+        str((row.get("scenario_metadata") or {}).get("motif_id") or "") for row in rows
     }
     variants = {str(row.get("prompt_variant_id") or "") for row in rows}
     targets = {str(row.get("model_name") or "") for row in rows}
@@ -113,9 +112,7 @@ def validate_source(path: Path, *, expected_sha256: str) -> dict[str, Any]:
 def validate_judges(config: dict[str, Any]) -> list[dict[str, Any]]:
     judges = list(config.get("judges") or [])
     families = {str(judge.get("model_family") or "") for judge in judges}
-    prompt_variants = {
-        str(judge.get("judge_prompt_variant") or "") for judge in judges
-    }
+    prompt_variants = {str(judge.get("judge_prompt_variant") or "") for judge in judges}
     names = [model_name(judge) for judge in judges]
     if len(judges) != 4 or len(set(names)) != 4:
         raise ValueError("Exactly four unique local judges are required")

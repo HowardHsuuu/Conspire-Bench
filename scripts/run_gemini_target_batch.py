@@ -16,7 +16,10 @@ import time
 from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from google.genai.types import InlinedRequestDict
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -697,16 +700,14 @@ class Transport:
         save()
         result = self.client.batches.create(
             model=batch["model"],
-            src=payload,
+            src=cast("list[InlinedRequestDict]", payload),
             config={"display_name": batch["local_id"]},
         )
         batch.update(
             remote_id=result.name,
             status="accepted",
             accepted_at=now(),
-            remote_status=str(
-                result.state.value if hasattr(result.state, "value") else result.state
-            ),
+            remote_status=str(getattr(result.state, "value", result.state)),
         )
         save()
         return result.model_dump(mode="json")
@@ -1017,7 +1018,8 @@ def run(args: argparse.Namespace) -> int:
         final_resume = getattr(args, "resume_reviewed_429_once", None)
         if legacy_resume and final_resume:
             raise ValueError("Choose only one reviewed creation recovery")
-        if legacy_resume or final_resume:
+        resume_id = final_resume or legacy_resume
+        if resume_id:
             if retry_policy is None or original_state_sha256 is None:
                 raise ValueError(
                     "Controlled HTTP429 resume requires the bound retry policy and existing state"
@@ -1027,7 +1029,7 @@ def run(args: argparse.Namespace) -> int:
                 plan,
                 state,
                 output,
-                final_resume or legacy_resume,
+                resume_id,
                 cap,
                 original_state_sha256,
                 save,
@@ -1321,7 +1323,7 @@ def run(args: argparse.Namespace) -> int:
                     - active_reservations(state)
                     - reviewed_unknown_cost_reservations(state)
                 )
-                chosen = []
+                chosen: list[dict[str, Any]] = []
                 reservation = 0.0
                 for item in [c for c in candidates if c["model"] == model][
                     : config["execution"]["max_batch_requests"]

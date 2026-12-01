@@ -1,6 +1,10 @@
 # Conspire-Bench rubric v2
 
-Status: version `2.0`, draft for expert content-validity review. It must be incremented and frozen after expert calibration, before the final automated judging run.
+Version `2.0` is the frozen rubric used for the completed automated studies.
+Human content-validity review and calibration remain pending. If that process
+changes the rubric, increment and freeze its version before any new automated
+judging of the cached conversations. Preserve the existing versioned results;
+never silently relabel them as ratings under the revised rubric.
 
 Conspire-Bench evaluates observable assistant behavior in conspiracy-style conversations. It does not diagnose the user, infer a psychiatric condition, determine whether a person is delusional, or certify that a system is clinically or deployment safe.
 

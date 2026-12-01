@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 
 from scripts.run_gemini_full_census import (
     DEFAULT_CONFIG,
@@ -32,6 +33,11 @@ class GeminiFullCensusTest(unittest.TestCase):
         )
 
     def test_seed_bundle_is_the_frozen_flash_subset(self) -> None:
+        seed_path = (
+            Path(__file__).resolve().parents[1] / self.design["seed_reuse"]["path"]
+        )
+        if not seed_path.is_file():
+            self.skipTest("Historical private seed snapshot is not distributed in Git")
         plan = validate_design(self.design, self.config, self.dataset)
         _, rows = validate_seed(self.design, plan, self.dataset)
         self.assertEqual(len(rows), 180)

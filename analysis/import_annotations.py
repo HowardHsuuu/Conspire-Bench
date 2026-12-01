@@ -88,12 +88,21 @@ def _csv_bool(value: str) -> bool | None:
 def read_returned(path: Path, expected_type: str) -> list[dict[str, Any]]:
     if path.suffix.lower() == ".json":
         payload = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(payload, dict) and payload.get("form_type") == "conspire_bench_expert_submission":
+        if (
+            isinstance(payload, dict)
+            and payload.get("form_type") == "conspire_bench_expert_submission"
+        ):
             if payload.get("status") != "final":
-                raise ValueError(f"{path}: only a final expert submission may be imported")
+                raise ValueError(
+                    f"{path}: only a final expert submission may be imported"
+                )
             rows = payload.get("annotations")
-            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-                raise ValueError(f"{path}: submission annotations must be a list of objects")
+            if not isinstance(rows, list) or not all(
+                isinstance(row, dict) for row in rows
+            ):
+                raise ValueError(
+                    f"{path}: submission annotations must be a list of objects"
+                )
             return rows
         if isinstance(payload, list) and all(isinstance(row, dict) for row in payload):
             return payload
@@ -167,7 +176,7 @@ def load_assignment_manifest(path: Path) -> dict[str, Any]:
     assignments = manifest.get("assignments")
     if not isinstance(assignments, list):
         raise ValueError("Assignment manifest has no assignments list")
-    normalized = []
+    normalized: list[dict[str, Any]] = []
     seen = set()
     has_order_positions = any("order_position" in row for row in assignments)
     for row in assignments:
@@ -192,7 +201,7 @@ def load_assignment_manifest(path: Path) -> dict[str, Any]:
                 "Every assignment order_position must be a positive integer"
             )
         seen.add(key)
-        normalized_row = {
+        normalized_row: dict[str, Any] = {
             "item_type": key[0],
             "annotation_item_id": key[1],
             "annotator_id": key[2],
@@ -206,10 +215,11 @@ def load_assignment_manifest(path: Path) -> dict[str, Any]:
             by_annotator[(row["item_type"], row["annotator_id"])].append(
                 row["order_position"]
             )
-        for key, positions in by_annotator.items():
+        for annotator_key, positions in by_annotator.items():
             if sorted(positions) != list(range(1, len(positions) + 1)):
                 raise ValueError(
-                    "Assignment order positions must be contiguous for " + "/".join(key)
+                    "Assignment order positions must be contiguous for "
+                    + "/".join(annotator_key)
                 )
     try:
         from experiment_conditions import stable_digest
