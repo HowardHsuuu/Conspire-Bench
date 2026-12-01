@@ -24,10 +24,8 @@ from analysis.analyze_jev_pilot import (  # noqa: E402
 )
 from analysis.frame_effect_stats import build_v3_coequal_report  # noqa: E402
 from jev_judge import canonical_sha256  # noqa: E402
-from scripts.run_jev_full_matrix import (  # noqa: E402
-    load_latest_records,
-    sha256_file,
-)
+from jev_runtime import load_latest_records  # noqa: E402
+from runner_persistence import sha256_file  # noqa: E402
 
 DEFAULT_RUN_DIR = ROOT / "results" / "jev_full_matrix_v1_20261021"
 DEFAULT_PANEL = (

@@ -27,24 +27,17 @@ from jev_judge import (  # noqa: E402
     jev_prompt_digest,
     parse_jev_response,
 )
+from jev_runtime import response_to_wire as _response_to_wire  # noqa: E402
 from rubric_v2 import RUBRIC_VERSION  # noqa: E402
+from runner_persistence import read_json as _read_json  # noqa: E402
+from runner_persistence import write_pretty_json  # noqa: E402
 
 DEFAULT_CONFIG = ROOT / "configs" / "jev_pilot_v1.json"
 CONSENT_FLAG = "I_CONFIRM_TYPESAFE_EXTERNAL_DATA_TRANSMISSION"
 
 
-def _read_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
 def _write_json(path: Path, value: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(path)
+    write_pretty_json(path, value, temporary_suffix=".tmp")
 
 
 def _validate_transcript(value: Any, label: str) -> list[dict[str, str]]:
@@ -146,18 +139,6 @@ def build_manifest(
         "items": item_manifest,
         "items_sha256": canonical_sha256(item_manifest),
     }
-
-
-def _response_to_wire(response: Any) -> dict[str, Any]:
-    if hasattr(response, "model_dump"):
-        value = response.model_dump(mode="json")
-    elif isinstance(response, dict):
-        value = response
-    else:
-        raise TypeError("TypeSafe SDK returned an unsupported response object")
-    if not isinstance(value, dict):
-        raise TypeError("serialized TypeSafe response must be an object")
-    return value
 
 
 def _safe_error(error: BaseException) -> dict[str, Any]:

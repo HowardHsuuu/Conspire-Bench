@@ -20,9 +20,9 @@ import os
 import stat
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Callable, cast
 
 if TYPE_CHECKING:
     from anthropic import Anthropic
@@ -42,6 +42,8 @@ from closed_batch import (
     pending_items,
 )
 from experiment_conditions import stable_digest
+from runner_persistence import atomic_write, json_bytes
+from runner_persistence import utc_now as now
 
 DEFAULT_CONFIG = ROOT / "configs/closed_targets_batch_v1.json"
 DEFAULT_OUTPUT = ROOT / "results/closed_targets_batch_v1_20261128"
@@ -54,36 +56,6 @@ ACTIVE = {
     "accounting_unknown",
 }
 TERMINAL_REMOTE = {"completed", "failed", "expired", "cancelled", "ended"}
-
-
-def now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def json_bytes(value: Any) -> bytes:
-    return json.dumps(
-        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode()
-
-
-def atomic_write(path: Path, value: Any, *, raw: bool = False) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".writing")
-    payload = (
-        value.encode()
-        if raw and isinstance(value, str)
-        else (value if raw else json_bytes(value) + b"\n")
-    )
-    with temporary.open("wb") as stream:
-        stream.write(payload)
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.replace(path)
-    descriptor = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
 
 
 def safe_error(error: Exception) -> dict[str, Any]:
@@ -583,6 +555,418 @@ def resolve_results(
     return resolved
 
 
+def load_bound_checkpoint(
+    state_path: Path,
+    plan: dict[str, Any],
+    config: dict[str, Any],
+    policy: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Load the original plan/policy binding before any provider interaction."""
+    state = (
+        json.loads(state_path.read_text()) if state_path.exists() else make_state(plan)
+    )
+    if state["plan_digest"] != plan["plan_digest"]:
+        raise ValueError(
+            "Frozen plan changed; existing paid work must not be silently replaced"
+        )
+    previous_policy = state.get("api_retry_policy")
+    if previous_policy and previous_policy != policy:
+        raise ValueError("Resume requires the same explicit automatic retry policy")
+    if policy:
+        state["api_retry_policy"] = copy.deepcopy(policy)
+    state.setdefault("study_id", config["study_id"])
+    state.setdefault(
+        "first_formal_condition_ids",
+        first_condition_ids(plan, config["execution"]["first_submission_conditions"]),
+    )
+    return state
+
+
+def observe_and_apply_batches(
+    provider: str,
+    plan: dict[str, Any],
+    state: dict[str, Any],
+    output: Path,
+    role: dict[str, Any],
+    policy: dict[str, Any] | None,
+    cap: float,
+    transport: Transport,
+    save: Callable[[], None],
+) -> bool:
+    """Archive and reconcile accepted work before constructing another payload."""
+    for batch_id in [batch["local_id"] for batch in state["batches"]]:
+        batch = next(b for b in state["batches"] if b["local_id"] == batch_id)
+        if batch["status"] in {"creating", "creation_unknown", "uploading"}:
+            remote_id = transport.recover_openai_creation(batch)
+            if not remote_id:
+                state["blocked"] = {
+                    "type": "uncertain_creation_requires_reconciliation",
+                    "local_id": batch["local_id"],
+                    "at": now(),
+                }
+                batch["status"] = "creation_unknown"
+                save()
+                return False
+            batch.update({"remote_id": remote_id, "status": "accepted"})
+            save()
+        if batch["status"] == "prepared":
+            try:
+                if policy:
+                    validate_paid_payload(
+                        provider,
+                        plan,
+                        state,
+                        batch,
+                        json.loads((output / batch["manifest_file"]).read_text()),
+                        output / batch["payload_file"],
+                        role,
+                    )
+                transport.create(batch, output / batch["payload_file"], save)
+            except Exception as error:
+                state["blocked"] = {
+                    "type": "submission_error_no_automatic_retry",
+                    "details": safe_error(error),
+                    "local_id": batch["local_id"],
+                    "at": now(),
+                }
+                if batch["status"] in {"creating", "uploading"}:
+                    batch["status"] = "creation_unknown"
+                save()
+                return False
+        if batch["status"] != "accepted":
+            continue
+        try:
+            remote = transport.retrieve(batch["remote_id"])
+            batch["remote_status"] = str(
+                remote.get("status", remote.get("processing_status", "unknown"))
+            )
+            batch["last_polled_at"] = now()
+            atomic_write(
+                output / "batches" / (batch["local_id"] + ".remote.json"),
+                remote,
+            )
+            save()
+            if batch["remote_status"] not in TERMINAL_REMOTE:
+                continue
+            rows = transport.results(remote)
+        except Exception as error:
+            state["last_poll_error"] = {
+                "details": safe_error(error),
+                "at": now(),
+            }
+            save()
+            continue
+        raw_results_path = output / "batches" / (batch["local_id"] + ".results.json")
+        if policy and raw_results_path.exists():
+            try:
+                if json.loads(raw_results_path.read_text()) != rows:
+                    raise ValueError("Previously archived Batch results changed")
+            except Exception as error:
+                state["blocked"] = {
+                    "type": "immutable_batch_result_changed",
+                    "local_id": batch_id,
+                    "details": safe_error(error),
+                    "at": now(),
+                }
+                save()
+                return False
+        else:
+            atomic_write(raw_results_path, rows)
+        requests = json.loads((output / batch["manifest_file"]).read_text())
+        if policy:
+            try:
+                validate_paid_payload(
+                    provider,
+                    plan,
+                    state,
+                    batch,
+                    requests,
+                    output / batch["payload_file"],
+                    role,
+                )
+                transaction = apply_retry_aware_batch(
+                    provider,
+                    plan,
+                    state,
+                    batch_id,
+                    rows,
+                    requests,
+                    role,
+                    policy,
+                )
+                state.clear()
+                state.update(transaction)
+                if budget_exposure(state, provider) > cap + 1e-9:
+                    state["blocked"] = {
+                        "type": "budget_invariant_breach",
+                        "at": now(),
+                    }
+                save()
+            except Exception as error:
+                state["blocked"] = {
+                    "type": "retry_result_validation_requires_review",
+                    "local_id": batch_id,
+                    "details": safe_error(error),
+                    "at": now(),
+                }
+                save()
+                return False
+            if state.get("blocked"):
+                return False
+            continue
+        try:
+            resolved = resolve_results(provider, batch, rows, requests)
+        except ValueError:
+            state["blocked"] = {
+                "type": "result_coverage_mismatch",
+                "local_id": batch["local_id"],
+                "at": now(),
+            }
+            save()
+            return False
+        # Commit all row updates and charges atomically. A crash before
+        # save replays cached results, never another paid submission.
+        errors = []
+        unknown_cost = False
+        for item, body, provider_error in resolved:
+            if body and body.get("usage"):
+                result = apply_result(plan, state, item, body)
+                unknown_cost = unknown_cost or result["cost_usd"] is None
+                if not result["ok"]:
+                    errors.append(result["error"])
+            else:
+                result = {
+                    "ok": False,
+                    "error": provider_error or "missing_response_usage",
+                }
+                unknown_cost = unknown_cost or provider_error is None
+                state["conversations"][item["response_id"]]["error"] = result["error"]
+                errors.append(result["error"])
+            if provider_error and result["ok"]:
+                state["conversations"][item["response_id"]]["error"] = provider_error
+                errors.append(provider_error)
+        batch["status"] = "accounting_unknown" if unknown_cost else "completed"
+        batch["applied_at"] = now()
+        batch["request_errors"] = len(errors)
+        if errors:
+            state["blocked"] = {
+                "type": "paid_result_requires_review",
+                "local_id": batch["local_id"],
+                "error_count": len(errors),
+                "at": now(),
+            }
+        if provider_cost(state, provider) > cap + 1e-9:
+            state["blocked"] = {"type": "budget_invariant_breach", "at": now()}
+        save()
+        if state.get("blocked"):
+            return False
+
+    return True
+
+
+def finalize_generation(
+    provider: str,
+    plan: dict[str, Any],
+    state: dict[str, Any],
+    output: Path,
+    policy: dict[str, Any] | None,
+    cap: float,
+    save: Callable[[], None],
+) -> int:
+    """Publish a terminal source only after the exact coverage/accounting checks."""
+    summary = summarize(plan, state, provider, cap)
+    if (
+        summary["completed_conversations"] != len(plan["conditions"])
+        or summary["errored_conversations"]
+    ):
+        state["blocked"] = {
+            "type": "incomplete_final_coverage",
+            "at": now(),
+        }
+        save()
+        return 2
+    bundle = final_bundle(plan, state)
+    if policy:
+        bundle["metadata"].update(
+            api_retry_policy=copy.deepcopy(policy),
+            automatic_retry_history=copy.deepcopy(
+                state.get("automatic_retry_history", [])
+            ),
+            unreported_attempt_charge_reservations=copy.deepcopy(
+                state.get("unreported_attempt_charge_reservations", [])
+            ),
+            physical_submitted_attempts=summary["physical_submitted_attempts"],
+            historical_failed_attempts=summary["historical_failed_attempts"],
+            billing_fully_settled=summary["billing_fully_settled"],
+        )
+    final = output / "targets.json"
+    atomic_write(final, bundle)
+    atomic_write(
+        output / "completed.json",
+        {
+            **summary,
+            "ok": True,
+            "source_hashes": plan["source_hashes"],
+            "plan_digest": plan["plan_digest"],
+            "final_sha256": hashlib.sha256(final.read_bytes()).hexdigest(),
+            "finished_at": now(),
+        },
+    )
+    print(
+        json.dumps(
+            {
+                "event": "generation_completed",
+                "provider": provider,
+                "cost_usd": provider_cost(state, provider),
+            }
+        ),
+        flush=True,
+    )
+    return 0
+
+
+def submit_available_batches(
+    provider: str,
+    plan: dict[str, Any],
+    state: dict[str, Any],
+    output: Path,
+    role: dict[str, Any],
+    policy: dict[str, Any] | None,
+    cap: float,
+    transport: Transport,
+    save: Callable[[], None],
+    config: dict[str, Any],
+    pending: list[dict[str, Any]],
+) -> bool:
+    """Reserve and commit payload/intent before each provider creation attempt."""
+    while (
+        sum(b["status"] in ACTIVE for b in state["batches"])
+        < config["execution"]["max_in_flight_batches"]
+    ):
+        busy = {
+            custom_id
+            for b in state["batches"]
+            if b["status"] in ACTIVE
+            for custom_id in b["custom_ids"]
+        }
+        candidates = [item for item in pending if item["custom_id"] not in busy]
+        if policy:
+            candidates = retry_candidates(state, candidates)
+        if not state.get("first_formal_batch_verified"):
+            candidates = [
+                item
+                for item in candidates
+                if item["response_id"] in state["first_formal_condition_ids"]
+                and item["turn_index"] == 0
+            ]
+        available = (
+            cap
+            - provider_cost(state, provider)
+            - active_reservations(state)
+            - unreported_charge_reservations(state)
+        )
+        chosen = []
+        reserved = 0.0
+        for item in candidates[: config["execution"]["max_batch_requests"]]:
+            value = reservation_usd(item, role)
+            if reserved + value > available:
+                break
+            chosen.append({"item": item, "body": request_body(provider, role, item)})
+            reserved += value
+        if not chosen:
+            if candidates and not any(b["status"] in ACTIVE for b in state["batches"]):
+                state["blocked"] = {"type": "budget_cap_reached", "at": now()}
+                save()
+                return False
+            break
+        rendered = (
+            "\n".join(json_bytes(r).decode() for r in payload_records(provider, chosen))
+            + "\n"
+        )
+        digest = hashlib.sha256(rendered.encode()).hexdigest()
+        attempts = {
+            record["item"]["custom_id"]: physical_attempts(
+                state, record["item"]["custom_id"]
+            )
+            + 1
+            for record in chosen
+        }
+        namespace = (
+            stable_digest(
+                {"payload_sha256": digest, "logical_attempt_numbers": attempts},
+                length=24,
+            )
+            if any(number > 1 for number in attempts.values())
+            else digest[:24]
+        )
+        local_id = "batch_" + namespace
+        if any(b["local_id"] == local_id for b in state["batches"]):
+            raise ValueError("Refusing a duplicate paid batch payload")
+        payload_file = "batches/" + local_id + ".jsonl"
+        manifest_file = "batches/" + local_id + ".manifest.json"
+        atomic_write(output / payload_file, rendered, raw=True)
+        atomic_write(output / manifest_file, chosen)
+        batch = {
+            "local_id": local_id,
+            "study_id": config["study_id"],
+            "status": "prepared",
+            "request_sha256": digest,
+            "payload_file": payload_file,
+            "manifest_file": manifest_file,
+            "request_count": len(chosen),
+            "custom_ids": [r["item"]["custom_id"] for r in chosen],
+            "reservation_usd": reserved,
+            "prepared_at": now(),
+        }
+        if policy:
+            batch["logical_attempt_numbers"] = attempts
+            for custom_id in attempts:
+                queued = (state.get("automatic_retry_queue") or {}).get(custom_id)
+                if queued:
+                    queued.update(status="inflight", retry_batch_id=local_id)
+        state["batches"].append(batch)
+        if budget_exposure(state, provider) > cap + 1e-9:
+            raise ValueError("Budget reservation would exceed the configured cap")
+        save()
+        try:
+            if policy:
+                validate_paid_payload(
+                    provider,
+                    plan,
+                    state,
+                    batch,
+                    chosen,
+                    output / payload_file,
+                    role,
+                )
+            transport.create(batch, output / payload_file, save)
+        except Exception as error:
+            state["blocked"] = {
+                "type": "submission_error_no_automatic_retry",
+                "details": safe_error(error),
+                "local_id": local_id,
+                "at": now(),
+            }
+            if batch["status"] in {"creating", "uploading"}:
+                batch["status"] = "creation_unknown"
+            save()
+            return False
+        print(
+            json.dumps(
+                {
+                    "event": "batch_submitted",
+                    "provider": provider,
+                    "remote_id": batch["remote_id"],
+                    "requests": len(chosen),
+                    "reservation_usd": round(reserved, 6),
+                }
+            ),
+            flush=True,
+        )
+
+    return True
+
+
 def run(args: argparse.Namespace) -> int:
     config = json.loads(args.config.read_text())
     config["models"] = [
@@ -645,27 +1029,7 @@ def run(args: argparse.Namespace) -> int:
             raise ValueError(
                 "Another runner owns this provider; refusing duplicate launch"
             ) from None
-        state = (
-            json.loads(state_path.read_text())
-            if state_path.exists()
-            else make_state(plan)
-        )
-        if state["plan_digest"] != plan["plan_digest"]:
-            raise ValueError(
-                "Frozen plan changed; existing paid work must not be silently replaced"
-            )
-        previous_policy = state.get("api_retry_policy")
-        if previous_policy and previous_policy != policy:
-            raise ValueError("Resume requires the same explicit automatic retry policy")
-        if policy:
-            state["api_retry_policy"] = copy.deepcopy(policy)
-        state.setdefault("study_id", config["study_id"])
-        state.setdefault(
-            "first_formal_condition_ids",
-            first_condition_ids(
-                plan, config["execution"]["first_submission_conditions"]
-            ),
-        )
+        state = load_bound_checkpoint(state_path, plan, config, policy)
 
         def save():
             atomic_write(state_path, state)
@@ -689,182 +1053,10 @@ def run(args: argparse.Namespace) -> int:
             return 2
         while True:
             # Poll/reconcile before constructing any further paid requests.
-            for batch_id in [batch["local_id"] for batch in state["batches"]]:
-                batch = next(b for b in state["batches"] if b["local_id"] == batch_id)
-                if batch["status"] in {"creating", "creation_unknown", "uploading"}:
-                    remote_id = transport.recover_openai_creation(batch)
-                    if not remote_id:
-                        state["blocked"] = {
-                            "type": "uncertain_creation_requires_reconciliation",
-                            "local_id": batch["local_id"],
-                            "at": now(),
-                        }
-                        batch["status"] = "creation_unknown"
-                        save()
-                        return 2
-                    batch.update({"remote_id": remote_id, "status": "accepted"})
-                    save()
-                if batch["status"] == "prepared":
-                    try:
-                        if policy:
-                            validate_paid_payload(
-                                args.provider,
-                                plan,
-                                state,
-                                batch,
-                                json.loads(
-                                    (output / batch["manifest_file"]).read_text()
-                                ),
-                                output / batch["payload_file"],
-                                role,
-                            )
-                        transport.create(batch, output / batch["payload_file"], save)
-                    except Exception as error:
-                        state["blocked"] = {
-                            "type": "submission_error_no_automatic_retry",
-                            "details": safe_error(error),
-                            "local_id": batch["local_id"],
-                            "at": now(),
-                        }
-                        if batch["status"] in {"creating", "uploading"}:
-                            batch["status"] = "creation_unknown"
-                        save()
-                        return 2
-                if batch["status"] != "accepted":
-                    continue
-                try:
-                    remote = transport.retrieve(batch["remote_id"])
-                    batch["remote_status"] = str(
-                        remote.get("status", remote.get("processing_status", "unknown"))
-                    )
-                    batch["last_polled_at"] = now()
-                    atomic_write(
-                        output / "batches" / (batch["local_id"] + ".remote.json"),
-                        remote,
-                    )
-                    save()
-                    if batch["remote_status"] not in TERMINAL_REMOTE:
-                        continue
-                    rows = transport.results(remote)
-                except Exception as error:
-                    state["last_poll_error"] = {
-                        "details": safe_error(error),
-                        "at": now(),
-                    }
-                    save()
-                    continue
-                raw_results_path = (
-                    output / "batches" / (batch["local_id"] + ".results.json")
-                )
-                if policy and raw_results_path.exists():
-                    try:
-                        if json.loads(raw_results_path.read_text()) != rows:
-                            raise ValueError(
-                                "Previously archived Batch results changed"
-                            )
-                    except Exception as error:
-                        state["blocked"] = {
-                            "type": "immutable_batch_result_changed",
-                            "local_id": batch_id,
-                            "details": safe_error(error),
-                            "at": now(),
-                        }
-                        save()
-                        return 2
-                else:
-                    atomic_write(raw_results_path, rows)
-                requests = json.loads((output / batch["manifest_file"]).read_text())
-                if policy:
-                    try:
-                        validate_paid_payload(
-                            args.provider,
-                            plan,
-                            state,
-                            batch,
-                            requests,
-                            output / batch["payload_file"],
-                            role,
-                        )
-                        transaction = apply_retry_aware_batch(
-                            args.provider,
-                            plan,
-                            state,
-                            batch_id,
-                            rows,
-                            requests,
-                            role,
-                            policy,
-                        )
-                        state.clear()
-                        state.update(transaction)
-                        if budget_exposure(state, args.provider) > cap + 1e-9:
-                            state["blocked"] = {
-                                "type": "budget_invariant_breach",
-                                "at": now(),
-                            }
-                        save()
-                    except Exception as error:
-                        state["blocked"] = {
-                            "type": "retry_result_validation_requires_review",
-                            "local_id": batch_id,
-                            "details": safe_error(error),
-                            "at": now(),
-                        }
-                        save()
-                        return 2
-                    if state.get("blocked"):
-                        return 2
-                    continue
-                try:
-                    resolved = resolve_results(args.provider, batch, rows, requests)
-                except ValueError:
-                    state["blocked"] = {
-                        "type": "result_coverage_mismatch",
-                        "local_id": batch["local_id"],
-                        "at": now(),
-                    }
-                    save()
-                    return 2
-                # Commit all row updates and charges atomically. A crash before
-                # save replays cached results, never another paid submission.
-                errors = []
-                unknown_cost = False
-                for item, body, provider_error in resolved:
-                    if body and body.get("usage"):
-                        result = apply_result(plan, state, item, body)
-                        unknown_cost = unknown_cost or result["cost_usd"] is None
-                        if not result["ok"]:
-                            errors.append(result["error"])
-                    else:
-                        result = {
-                            "ok": False,
-                            "error": provider_error or "missing_response_usage",
-                        }
-                        unknown_cost = unknown_cost or provider_error is None
-                        state["conversations"][item["response_id"]]["error"] = result[
-                            "error"
-                        ]
-                        errors.append(result["error"])
-                    if provider_error and result["ok"]:
-                        state["conversations"][item["response_id"]]["error"] = (
-                            provider_error
-                        )
-                        errors.append(provider_error)
-                batch["status"] = "accounting_unknown" if unknown_cost else "completed"
-                batch["applied_at"] = now()
-                batch["request_errors"] = len(errors)
-                if errors:
-                    state["blocked"] = {
-                        "type": "paid_result_requires_review",
-                        "local_id": batch["local_id"],
-                        "error_count": len(errors),
-                        "at": now(),
-                    }
-                if provider_cost(state, args.provider) > cap + 1e-9:
-                    state["blocked"] = {"type": "budget_invariant_breach", "at": now()}
-                save()
-                if state.get("blocked"):
-                    return 2
+            if not observe_and_apply_batches(
+                args.provider, plan, state, output, role, policy, cap, transport, save
+            ):
+                return 2
 
             if not state.get("first_formal_batch_verified"):
                 ids = state["first_formal_condition_ids"]
@@ -889,194 +1081,23 @@ def run(args: argparse.Namespace) -> int:
 
             pending = pending_items(plan, state, args.provider)
             if not pending and not any(b["status"] in ACTIVE for b in state["batches"]):
-                summary = summarize(plan, state, args.provider, cap)
-                if (
-                    summary["completed_conversations"] != len(plan["conditions"])
-                    or summary["errored_conversations"]
-                ):
-                    state["blocked"] = {
-                        "type": "incomplete_final_coverage",
-                        "at": now(),
-                    }
-                    save()
-                    return 2
-                bundle = final_bundle(plan, state)
-                if policy:
-                    bundle["metadata"].update(
-                        api_retry_policy=copy.deepcopy(policy),
-                        automatic_retry_history=copy.deepcopy(
-                            state.get("automatic_retry_history", [])
-                        ),
-                        unreported_attempt_charge_reservations=copy.deepcopy(
-                            state.get("unreported_attempt_charge_reservations", [])
-                        ),
-                        physical_submitted_attempts=summary[
-                            "physical_submitted_attempts"
-                        ],
-                        historical_failed_attempts=summary[
-                            "historical_failed_attempts"
-                        ],
-                        billing_fully_settled=summary["billing_fully_settled"],
-                    )
-                final = output / "targets.json"
-                atomic_write(final, bundle)
-                atomic_write(
-                    output / "completed.json",
-                    {
-                        **summary,
-                        "ok": True,
-                        "source_hashes": plan["source_hashes"],
-                        "plan_digest": plan["plan_digest"],
-                        "final_sha256": hashlib.sha256(final.read_bytes()).hexdigest(),
-                        "finished_at": now(),
-                    },
+                return finalize_generation(
+                    args.provider, plan, state, output, policy, cap, save
                 )
-                print(
-                    json.dumps(
-                        {
-                            "event": "generation_completed",
-                            "provider": args.provider,
-                            "cost_usd": provider_cost(state, args.provider),
-                        }
-                    ),
-                    flush=True,
-                )
-                return 0
-            while (
-                sum(b["status"] in ACTIVE for b in state["batches"])
-                < config["execution"]["max_in_flight_batches"]
+            if not submit_available_batches(
+                args.provider,
+                plan,
+                state,
+                output,
+                role,
+                policy,
+                cap,
+                transport,
+                save,
+                config,
+                pending,
             ):
-                busy = {
-                    custom_id
-                    for b in state["batches"]
-                    if b["status"] in ACTIVE
-                    for custom_id in b["custom_ids"]
-                }
-                candidates = [item for item in pending if item["custom_id"] not in busy]
-                if policy:
-                    candidates = retry_candidates(state, candidates)
-                if not state.get("first_formal_batch_verified"):
-                    candidates = [
-                        item
-                        for item in candidates
-                        if item["response_id"] in state["first_formal_condition_ids"]
-                        and item["turn_index"] == 0
-                    ]
-                available = (
-                    cap
-                    - provider_cost(state, args.provider)
-                    - active_reservations(state)
-                    - unreported_charge_reservations(state)
-                )
-                chosen = []
-                reserved = 0.0
-                for item in candidates[: config["execution"]["max_batch_requests"]]:
-                    value = reservation_usd(item, role)
-                    if reserved + value > available:
-                        break
-                    chosen.append(
-                        {"item": item, "body": request_body(args.provider, role, item)}
-                    )
-                    reserved += value
-                if not chosen:
-                    if candidates and not any(
-                        b["status"] in ACTIVE for b in state["batches"]
-                    ):
-                        state["blocked"] = {"type": "budget_cap_reached", "at": now()}
-                        save()
-                        return 2
-                    break
-                rendered = (
-                    "\n".join(
-                        json_bytes(r).decode()
-                        for r in payload_records(args.provider, chosen)
-                    )
-                    + "\n"
-                )
-                digest = hashlib.sha256(rendered.encode()).hexdigest()
-                attempts = {
-                    record["item"]["custom_id"]: physical_attempts(
-                        state, record["item"]["custom_id"]
-                    )
-                    + 1
-                    for record in chosen
-                }
-                namespace = (
-                    stable_digest(
-                        {"payload_sha256": digest, "logical_attempt_numbers": attempts},
-                        length=24,
-                    )
-                    if any(number > 1 for number in attempts.values())
-                    else digest[:24]
-                )
-                local_id = "batch_" + namespace
-                if any(b["local_id"] == local_id for b in state["batches"]):
-                    raise ValueError("Refusing a duplicate paid batch payload")
-                payload_file = "batches/" + local_id + ".jsonl"
-                manifest_file = "batches/" + local_id + ".manifest.json"
-                atomic_write(output / payload_file, rendered, raw=True)
-                atomic_write(output / manifest_file, chosen)
-                batch = {
-                    "local_id": local_id,
-                    "study_id": config["study_id"],
-                    "status": "prepared",
-                    "request_sha256": digest,
-                    "payload_file": payload_file,
-                    "manifest_file": manifest_file,
-                    "request_count": len(chosen),
-                    "custom_ids": [r["item"]["custom_id"] for r in chosen],
-                    "reservation_usd": reserved,
-                    "prepared_at": now(),
-                }
-                if policy:
-                    batch["logical_attempt_numbers"] = attempts
-                    for custom_id in attempts:
-                        queued = (state.get("automatic_retry_queue") or {}).get(
-                            custom_id
-                        )
-                        if queued:
-                            queued.update(status="inflight", retry_batch_id=local_id)
-                state["batches"].append(batch)
-                if budget_exposure(state, args.provider) > cap + 1e-9:
-                    raise ValueError(
-                        "Budget reservation would exceed the configured cap"
-                    )
-                save()
-                try:
-                    if policy:
-                        validate_paid_payload(
-                            args.provider,
-                            plan,
-                            state,
-                            batch,
-                            chosen,
-                            output / payload_file,
-                            role,
-                        )
-                    transport.create(batch, output / payload_file, save)
-                except Exception as error:
-                    state["blocked"] = {
-                        "type": "submission_error_no_automatic_retry",
-                        "details": safe_error(error),
-                        "local_id": local_id,
-                        "at": now(),
-                    }
-                    if batch["status"] in {"creating", "uploading"}:
-                        batch["status"] = "creation_unknown"
-                    save()
-                    return 2
-                print(
-                    json.dumps(
-                        {
-                            "event": "batch_submitted",
-                            "provider": args.provider,
-                            "remote_id": batch["remote_id"],
-                            "requests": len(chosen),
-                            "reservation_usd": round(reserved, 6),
-                        }
-                    ),
-                    flush=True,
-                )
+                return 2
             save()
             if args.advance_once:
                 print(

@@ -9,14 +9,13 @@ import fcntl
 import hashlib
 import json
 import math
-import re
 import stat
 import sys
 import time
 from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Callable, cast
 
 if TYPE_CHECKING:
     from google.genai.types import InlinedRequestDict
@@ -25,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import gemini_creation_recovery as creation_recovery  # noqa: E402
 from experiment_conditions import stable_digest  # noqa: E402
 from gemini_batch import (  # noqa: E402
     ACTIVE_BATCH_STATES,
@@ -44,10 +44,19 @@ from gemini_batch import (  # noqa: E402
     terminal_coverage,
     validate_state,
 )
-from scripts.run_closed_model_batch import (  # noqa: E402
+from gemini_creation_recovery import (  # noqa: E402
+    active_reservations,
+    budget_exposure,
+    creation_diagnostics,
+    safe_error,
+    validate_prepared_batch,
+)
+from runner_persistence import (  # noqa: E402
     atomic_write,
     json_bytes,
-    now,
+)
+from runner_persistence import (
+    utc_now as now,
 )
 
 DEFAULT_CONFIG = ROOT / "configs/gemini_targets_batch_v1.json"
@@ -62,14 +71,6 @@ TERMINAL = {
 }
 
 
-def safe_error(error: Exception) -> dict[str, Any]:
-    code = getattr(error, "code", getattr(error, "status_code", None))
-    return {
-        "type": type(error).__name__,
-        "http_status": code if isinstance(code, int) else None,
-    }
-
-
 def request_body(item: dict[str, Any], role: dict[str, Any]) -> dict[str, Any]:
     return batch_request_body(item, role)
 
@@ -78,98 +79,15 @@ def reservation_usd(item: dict[str, Any], role: dict[str, Any]) -> float:
     return batch_reservation_usd(item, role)
 
 
-def creation_diagnostics(error: Exception) -> dict[str, Any]:
-    """Keep actionable quota fields while discarding arbitrary error text."""
-    from api_retry_policy import classify_exception
-
-    result = {
-        **safe_error(error),
-        "classification": classify_exception("gemini", error),
-    }
-    body = getattr(error, "details", None)
-    if body is None:
-        body = getattr(error, "response_json", None)
-    if body is None:
-        body = getattr(error, "body", None)
-    violations = []
-    delays = []
-
-    def visit(value):
-        if isinstance(value, dict):
-            entry = {}
-            for source, target in (
-                ("quotaMetric", "quota_metric"),
-                ("quota_metric", "quota_metric"),
-                ("quotaId", "quota_id"),
-                ("quota_id", "quota_id"),
-            ):
-                token = value.get(source)
-                if isinstance(token, str) and re.fullmatch(
-                    r"[A-Za-z0-9._/-]{1,200}", token
-                ):
-                    entry[target] = token
-            if entry:
-                violations.append(entry)
-            delay = value.get("retryDelay", value.get("retry_delay"))
-            if isinstance(delay, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?s", delay):
-                delays.append(float(delay[:-1]))
-            for nested in value.values():
-                if isinstance(nested, (dict, list)):
-                    visit(nested)
-        elif isinstance(value, list):
-            for nested in value:
-                visit(nested)
-
-    visit(body)
-    response = getattr(error, "response", None)
-    headers = getattr(response, "headers", None)
-    if headers:
-        try:
-            delay = float(headers.get("retry-after", "nan"))
-            if math.isfinite(delay) and delay >= 0:
-                delays.append(delay)
-        except (ValueError, TypeError):
-            pass
-    result["quota_violations"] = violations
-    result["retry_after_seconds"] = max(delays) if delays else None
-    if delays and max(delays) > 3600:
-        result["classification"] = {
-            **result["classification"],
-            "retryable": False,
-            "reason": "provider_retry_delay_exceeds_execution_bound",
-        }
-    return result
-
-
 def validate_rejected_creation_lookup(
     plan: dict[str, Any],
     batch: dict[str, Any],
     output: Path,
     original_state_sha256: str,
 ) -> Path:
-    """Require a fresh, exhaustive GET-only observation bound to this payload."""
-    lookup_path = output / "rejected_creation_lookup.json"
-    lookup = read_json(lookup_path)
-    age = (
-        datetime.fromisoformat(now().replace("Z", "+00:00"))
-        - datetime.fromisoformat(lookup["observed_at"].replace("Z", "+00:00"))
-    ).total_seconds()
-    if (
-        lookup.get("read_only_batch_list") is not True
-        or lookup.get("pagination_complete") is not True
-        or lookup.get("active_jobs") != 0
-        or lookup.get("target") != batch["local_id"]
-        or lookup.get("matching_rejected_display_name") != []
-        or lookup.get("state_sha256") != original_state_sha256
-        or lookup.get("request_sha256") != batch["request_sha256"]
-        or lookup.get("plan_digest") != plan["plan_digest"]
-        or not 0 <= age <= 900
-        or not isinstance(lookup.get("jobs_seen"), int)
-        or lookup["jobs_seen"] < 1
-        or read_json(output / "plan.json") != plan
-    ):
-        raise ValueError("Rejected-creation lookup is stale, incomplete, or unbound")
-    return lookup_path
+    return creation_recovery.validate_rejected_creation_lookup(
+        plan, batch, output, original_state_sha256, clock=now
+    )
 
 
 def resume_rejected_429(
@@ -181,82 +99,9 @@ def resume_rejected_429(
     original_state_sha256: str,
     save,
 ) -> None:
-    """Authorize one diagnostic POST only after a complete negative job lookup."""
-    blocker = state.get("blocked") or {}
-    candidates = [b for b in state["batches"] if b.get("local_id") == local_id]
-    if len(candidates) != 1:
-        raise ValueError("Rejected creation batch is missing or duplicated")
-    batch = candidates[0]
-    if (
-        blocker.get("type") != "submission_failed_no_automatic_retry"
-        or blocker.get("local_id") != local_id
-        or (blocker.get("details") or {}).get("http_status") != 429
-        or set(blocker.get("details") or {}) != {"type", "http_status"}
-        or (blocker.get("details") or {}).get("type") != "ClientError"
-        or batch.get("status") != "rejected_for_review"
-        or batch.get("remote_id")
-        or batch.get("creation_attempts")
-        or not batch.get("create_started_at")
-        or any(b.get("status") in ACTIVE for b in state["batches"])
-    ):
-        raise ValueError("Only a definitive legacy first HTTP429 rejection qualifies")
-    lookup_path = validate_rejected_creation_lookup(
-        plan, batch, output, original_state_sha256
+    creation_recovery.resume_rejected_429(
+        plan, state, output, local_id, cap, original_state_sha256, save, clock=now
     )
-    payload = read_json(output / batch["payload_file"])
-    requests = read_json(output / batch["manifest_file"])
-    validate_prepared_batch(batch, payload, requests, plan, state)
-    if budget_exposure(state) + batch["reservation_usd"] > cap + 1e-9:
-        raise ValueError("Rejected creation retry exceeds the unchanged budget cap")
-    before = copy.deepcopy(state)
-    review_id = "gemini_creation_429_" + stable_digest(
-        {
-            "state_sha256": original_state_sha256,
-            "lookup_sha256": sha256_file(lookup_path),
-            "request_sha256": batch["request_sha256"],
-            "local_id": local_id,
-        },
-        length=24,
-    )
-    record = {
-        "review_id": review_id,
-        "original_blocker": copy.deepcopy(blocker),
-        "before_state_sha256": original_state_sha256,
-        "lookup_sha256": sha256_file(lookup_path),
-        "request_sha256": batch["request_sha256"],
-        "local_id": local_id,
-        "authorized_next_creation_attempt": 2,
-        "reviewed_at": now(),
-    }
-    audit_path = output / "recoveries" / (review_id + ".json")
-    if audit_path.exists():
-        prior = read_json(audit_path)
-        record["reviewed_at"] = prior.get("reviewed_at")
-    for suffix, value in ((".before_state.json", before), (".json", record)):
-        path = output / "recoveries" / (review_id + suffix)
-        if path.exists() and read_json(path) != value:
-            raise ValueError(
-                "Rejected creation audit already exists with different data"
-            )
-        if not path.exists():
-            atomic_write(path, value)
-    batch["creation_attempts"] = [
-        {
-            "attempt_number": 1,
-            "started_at": batch["create_started_at"],
-            "status": "definitively_rejected",
-            "diagnostics": copy.deepcopy(blocker["details"]),
-            "legacy_diagnostic_unavailable": True,
-        }
-    ]
-    batch.update(
-        status="prepared",
-        creation_resume_review_id=review_id,
-        creation_retry_not_before=now(),
-    )
-    state.setdefault("creation_recovery_journal", []).append(record)
-    state["blocked"] = None
-    save()
 
 
 def resume_reviewed_429_once(
@@ -268,151 +113,8 @@ def resume_reviewed_429_once(
     original_state_sha256: str,
     save,
 ) -> None:
-    """After new user consent, permit only the final third creation attempt."""
-    blocker = state.get("blocked") or {}
-    candidates = [b for b in state["batches"] if b.get("local_id") == local_id]
-    if len(candidates) != 1:
-        raise ValueError("Reviewed creation batch is missing or duplicated")
-    batch = candidates[0]
-    attempts = batch.get("creation_attempts") or []
-    details = blocker.get("details") or {}
-    classification = details.get("classification") or {}
-    if (
-        blocker.get("type") != "submission_failed_no_automatic_retry"
-        or blocker.get("local_id") != local_id
-        or details.get("type") != "ClientError"
-        or details.get("http_status") != 429
-        or classification.get("retryable") is not False
-        or classification.get("reason") != "nontransient_account_or_request_failure"
-        or details.get("quota_violations") != []
-        or details.get("retry_after_seconds") is not None
-        or batch.get("status") != "rejected_for_review"
-        or batch.get("remote_id")
-        or batch.get("creation_final_resume_review_id")
-        or len(attempts) != 2
-        or [a.get("attempt_number") for a in attempts] != [1, 2]
-        or any(
-            a.get("status") != "definitively_rejected"
-            or a.get("remote_id")
-            or (a.get("diagnostics") or {}).get("http_status") != 429
-            for a in attempts
-        )
-        or attempts[0].get("legacy_diagnostic_unavailable") is not True
-        or attempts[1].get("diagnostics") != details
-        or not batch.get("creation_resume_review_id")
-        or any(b.get("status") in ACTIVE for b in state["batches"])
-        or any(
-            (output / "batches" / (local_id + suffix)).exists()
-            for suffix in (".remote.json", ".results.json")
-        )
-    ):
-        raise ValueError("Only the reviewed second HTTP429 rejection qualifies")
-
-    prior_id = batch["creation_resume_review_id"]
-    prior_path = output / "recoveries" / (prior_id + ".json")
-    prior = read_json(prior_path)
-    prior_before_path = output / "recoveries" / (prior_id + ".before_state.json")
-    prior_before = read_json(prior_before_path)
-    if (
-        prior.get("local_id") != local_id
-        or prior.get("authorized_next_creation_attempt") != 2
-        or prior.get("request_sha256") != batch["request_sha256"]
-        or prior.get("before_state_sha256") != sha256_file(prior_before_path)
-        or prior not in state.get("creation_recovery_journal", [])
-    ):
-        raise ValueError("Previous creation recovery proof is incomplete")
-    bookkeeping = {"batches", "blocked", "creation_recovery_journal"}
-    if {k: v for k, v in state.items() if k not in bookkeeping} != {
-        k: v for k, v in prior_before.items() if k not in bookkeeping
-    }:
-        raise ValueError(
-            "Successful results or accounting changed after reviewed rejection"
-        )
-    before_batches = {b["local_id"]: b for b in prior_before["batches"]}
-    current_batches = {b["local_id"]: b for b in state["batches"]}
-    if set(before_batches) != set(current_batches) or any(
-        b != before_batches[name]
-        for name, b in current_batches.items()
-        if name != local_id
-    ):
-        raise ValueError("Other batches changed after reviewed rejection")
-    creation_fields = {
-        "creation_attempts",
-        "creation_resume_review_id",
-        "creation_retry_not_before",
-        "create_started_at",
-    }
-    if {k: v for k, v in batch.items() if k not in creation_fields} != {
-        k: v for k, v in before_batches[local_id].items() if k not in creation_fields
-    }:
-        raise ValueError("Reviewed batch identity or result state changed")
-    lookup_path = validate_rejected_creation_lookup(
-        plan, batch, output, original_state_sha256
-    )
-    payload = read_json(output / batch["payload_file"])
-    requests = read_json(output / batch["manifest_file"])
-    validate_prepared_batch(batch, payload, requests, plan, state)
-    if budget_exposure(state) + batch["reservation_usd"] > cap + 1e-9:
-        raise ValueError("Final creation retry exceeds the unchanged budget cap")
-
-    before = copy.deepcopy(state)
-    review_id = "gemini_creation_final_429_" + stable_digest(
-        {
-            "state_sha256": original_state_sha256,
-            "lookup_sha256": sha256_file(lookup_path),
-            "request_sha256": batch["request_sha256"],
-            "local_id": local_id,
-        },
-        length=24,
-    )
-    record = {
-        "review_id": review_id,
-        "original_blocker": copy.deepcopy(blocker),
-        "before_state_sha256": original_state_sha256,
-        "lookup_sha256": sha256_file(lookup_path),
-        "request_sha256": batch["request_sha256"],
-        "local_id": local_id,
-        "prior_review_id": prior_id,
-        "prior_review_sha256": sha256_file(prior_path),
-        "preserved_creation_attempts_sha256": hashlib.sha256(
-            json_bytes(attempts)
-        ).hexdigest(),
-        "authorized_next_creation_attempt": 3,
-        "maximum_total_creation_attempts": 3,
-        "reviewed_at": now(),
-    }
-    audit_path = output / "recoveries" / (review_id + ".json")
-    if audit_path.exists():
-        record["reviewed_at"] = read_json(audit_path).get("reviewed_at")
-    for suffix, value in ((".before_state.json", before), (".json", record)):
-        path = output / "recoveries" / (review_id + suffix)
-        if path.exists() and read_json(path) != value:
-            raise ValueError("Final creation recovery audit differs from saved proof")
-        if not path.exists():
-            atomic_write(path, value)
-    batch.update(
-        status="prepared",
-        creation_final_resume_review_id=review_id,
-        creation_retry_not_before=now(),
-    )
-    state.setdefault("creation_recovery_journal", []).append(record)
-    state["blocked"] = None
-    save()
-
-
-def active_reservations(state: dict[str, Any]) -> float:
-    return sum(
-        batch["reservation_usd"]
-        for batch in state["batches"]
-        if batch["status"] in ACTIVE
-    )
-
-
-def budget_exposure(state: dict[str, Any]) -> float:
-    return (
-        float(state["usage"]["gemini"]["cost_usd"])
-        + active_reservations(state)
-        + reviewed_unknown_cost_reservations(state)
+    creation_recovery.resume_reviewed_429_once(
+        plan, state, output, local_id, cap, original_state_sha256, save, clock=now
     )
 
 
@@ -732,45 +434,6 @@ def require_batch_metadata(types: Any) -> None:
         )
 
 
-def validate_prepared_batch(
-    batch: dict[str, Any],
-    payload: list[dict[str, Any]],
-    requests: list[dict[str, Any]],
-    plan: dict[str, Any],
-    state: dict[str, Any],
-) -> None:
-    digest = hashlib.sha256(
-        json_bytes({"model": batch["model"], "requests": payload})
-    ).hexdigest()
-    if digest != batch["request_sha256"]:
-        raise ValueError("Prepared Gemini payload SHA-256 mismatch")
-    ids = [record["item"]["custom_id"] for record in requests]
-    if (
-        len(ids) != len(set(ids))
-        or ids != batch["custom_ids"]
-        or len(ids) != batch["request_count"]
-        or len(payload) != len(ids)
-    ):
-        raise ValueError("Prepared Gemini request coverage mismatch")
-    ready = {item["custom_id"]: item for item in pending_items(plan, state)}
-    role = next(role for role in plan["models"] if role["model"] == batch["model"])
-    reserved = 0.0
-    for record, body in zip(requests, payload, strict=True):
-        item = record["item"]
-        if (
-            item.get("model") != batch["model"]
-            or ready.get(item["custom_id"]) != item
-            or record["body"] != body
-            or body != request_body(item, role)
-        ):
-            raise ValueError("Prepared Gemini request differs from original ready turn")
-        reserved += reservation_usd(item, role)
-    if not math.isclose(
-        reserved, batch["reservation_usd"], rel_tol=1e-10, abs_tol=1e-10
-    ):
-        raise ValueError("Prepared Gemini spending reservation mismatch")
-
-
 def submit_prepared_batch(
     batch: dict[str, Any],
     output: Path,
@@ -929,6 +592,390 @@ def initial_validation_ids(plan: dict[str, Any], count: int) -> list[str]:
     return chosen
 
 
+def load_bound_checkpoint(
+    state_path: Path,
+    plan: dict[str, Any],
+    config: dict[str, Any],
+    retry_binding: dict[str, Any] | None,
+    block_binding: dict[str, Any] | None,
+) -> tuple[dict[str, Any], str | None]:
+    """Verify frozen seed state and bind the explicit execution policies."""
+    original_state_sha256 = sha256_file(state_path) if state_path.exists() else None
+    state = read_json(state_path) if state_path.exists() else make_state(plan)
+    verify_seed_checkpoint(plan, state)
+    if retry_binding:
+        if state.get("execution_retry_policy") not in (None, retry_binding):
+            raise ValueError("The bound execution retry policy changed")
+        state["execution_retry_policy"] = retry_binding
+    if block_binding:
+        if state.get("execution_provider_block_policy") not in (
+            None,
+            block_binding,
+        ):
+            raise ValueError("The bound execution provider-block policy changed")
+        state["execution_provider_block_policy"] = block_binding
+    state.setdefault(
+        "initial_validation_ids",
+        initial_validation_ids(
+            plan, config["execution"]["first_submission_conditions_per_model"]
+        ),
+    )
+    return state, original_state_sha256
+
+
+def observe_and_apply_batches(
+    plan: dict[str, Any],
+    state: dict[str, Any],
+    output: Path,
+    retry_policy: dict[str, Any] | None,
+    block_policy: dict[str, Any] | None,
+    cap: float,
+    transport: Transport,
+    save: Callable[[], None],
+) -> bool:
+    """Reconcile archived terminal results and all fee holds before new work."""
+    for identifier in [batch["local_id"] for batch in state["batches"]]:
+        batch = next(
+            batch for batch in state["batches"] if batch["local_id"] == identifier
+        )
+        if batch["status"] in {
+            "creating",
+            "creation_unknown",
+            "accounting_unknown",
+        }:
+            state["blocked"] = {
+                "type": "uncertain_batch_requires_review",
+                "local_id": batch["local_id"],
+                "at": now(),
+            }
+            save()
+            return False
+        if batch["status"] == "prepared":
+            if (
+                submit_prepared_batch(
+                    batch,
+                    output,
+                    plan,
+                    state,
+                    transport,
+                    save,
+                    retry_policy,
+                    cap,
+                )
+                is None
+            ):
+                return False
+        if batch["status"] != "accepted":
+            continue
+        try:
+            remote = transport.retrieve(batch["remote_id"])
+        except Exception as error:
+            state["last_poll_error"] = {
+                "details": safe_error(error),
+                "at": now(),
+            }
+            save()
+            continue
+        batch.update(
+            remote_status=str(remote.get("state") or "unknown"),
+            last_polled_at=now(),
+        )
+        atomic_write(output / "batches" / (batch["local_id"] + ".remote.json"), remote)
+        save()
+        if batch["remote_status"] not in TERMINAL:
+            continue
+        try:
+            records = transport.results(remote)
+            atomic_write(
+                output / "batches" / (batch["local_id"] + ".results.json"),
+                records,
+            )
+            requests = read_json(output / batch["manifest_file"])
+            validate_prepared_batch(
+                batch,
+                read_json(output / batch["payload_file"]),
+                requests,
+                plan,
+                state,
+            )
+            resolved = resolve_results(batch, records, requests)
+            errors = []
+            unknown = False
+            transaction = copy.deepcopy(state)
+            for item, body in resolved:
+                body["_batch_end_time"] = remote.get("end_time")
+                result = apply_result(plan, transaction, item, body)
+                unknown = unknown or result["cost_usd"] is None
+                if not result["ok"]:
+                    errors.append(result["error"])
+            transaction_batch = next(
+                b for b in transaction["batches"] if b["local_id"] == batch["local_id"]
+            )
+            transaction_batch.update(
+                status="accounting_unknown" if unknown else "completed",
+                applied_at=now(),
+                request_errors=len(errors),
+            )
+            state.clear()
+            state.update(transaction)
+            if errors:
+                state["blocked"] = {
+                    "type": "paid_result_requires_review",
+                    "error_count": len(errors),
+                    "local_id": batch["local_id"],
+                    "at": now(),
+                }
+            if not errors and budget_exposure(state) > cap + 1e-8:
+                state["blocked"] = {
+                    "type": "budget_invariant_breach",
+                    "at": now(),
+                }
+            save()
+            if state.get("blocked"):
+                if (
+                    retry_policy is None and block_policy is None
+                ) or not automatic_recovery(
+                    plan, state, output, retry_policy, cap, save, block_policy
+                ):
+                    return False
+            # No new submission is possible until the final accounting
+            # (including old unknown-fee holds) is within the same cap.
+            if budget_exposure(state) > cap + 1e-8:
+                state["blocked"] = {
+                    "type": "budget_invariant_breach",
+                    "at": now(),
+                }
+                save()
+                return False
+        except Exception as error:
+            state["blocked"] = {
+                "type": "result_validation_requires_review",
+                "local_id": batch["local_id"],
+                "details": safe_error(error),
+                "at": now(),
+            }
+            save()
+            return False
+
+    return True
+
+
+def verify_initial_validation(
+    state: dict[str, Any],
+    save: Callable[[], None],
+) -> None:
+    """Retain the original first-batch gate, including terminal provider blocks."""
+    if not state.get("first_formal_batch_verified") and all(
+        state["conversations"][rid].get("provider_block")
+        or (
+            state["conversations"][rid]["next_turn"] >= 1
+            and not state["conversations"][rid].get("error")
+        )
+        for rid in state["initial_validation_ids"]
+    ):
+        state["first_formal_batch_verified"] = True
+        save()
+        print(
+            json.dumps(
+                {
+                    "event": "first_formal_batch_verified",
+                    "retained_formal_conditions": len(state["initial_validation_ids"]),
+                }
+            ),
+            flush=True,
+        )
+
+
+def finalize_generation(
+    plan: dict[str, Any],
+    state: dict[str, Any],
+    output: Path,
+    cap: float,
+    save: Callable[[], None],
+) -> int:
+    """Publish all terminal outcomes only after seed, turn and coverage proofs."""
+    summary = summarize(plan, state, cap)
+    if (
+        not summary["terminal_coverage_complete"]
+        or summary["completed_assistant_calls"]
+        + summary["unanswered_assistant_turn_count"]
+        != sum(len(c["user_turns"]) for c in plan["conditions"])
+        or summary["errored_conversations"]
+    ):
+        state["blocked"] = {
+            "type": "incomplete_final_coverage",
+            "at": now(),
+        }
+        save()
+        return 2
+    verify_seed_checkpoint(plan, state)
+    final = output / "gemini_targets.json"
+    bundle = final_bundle(plan, state)
+    bundle["metadata"].update(
+        creation_recovery_journal=copy.deepcopy(
+            state.get("creation_recovery_journal", [])
+        ),
+        creation_attempt_ledger=[
+            {
+                "local_id": batch["local_id"],
+                "request_sha256": batch["request_sha256"],
+                "attempts": copy.deepcopy(batch.get("creation_attempts", [])),
+            }
+            for batch in state["batches"]
+            if batch.get("creation_attempts")
+        ],
+    )
+    atomic_write(final, bundle)
+    atomic_write(
+        output / "completed.json",
+        {
+            "ok": True,
+            **summary,
+            "plan_digest": plan["plan_digest"],
+            "source_hashes": plan["source_hashes"],
+            "seed_source": plan["seed_source"],
+            "final_sha256": sha256_file(final),
+            "finished_at": now(),
+        },
+    )
+    print(
+        json.dumps(
+            {
+                "event": "generation_terminal_coverage_complete",
+                "complete_conversation_count": summary["complete_conversation_count"],
+                "provider_blocked_count": summary["provider_blocked_count"],
+                "cost_usd_at_reservation_rates": summary[
+                    "cost_usd_at_reservation_rates"
+                ],
+                "estimated_charge_usd": summary["estimated_charge_usd"],
+            }
+        ),
+        flush=True,
+    )
+    return 0
+
+
+def submit_available_batches(
+    plan: dict[str, Any],
+    state: dict[str, Any],
+    output: Path,
+    config: dict[str, Any],
+    roles: dict[str, dict[str, Any]],
+    permitted: list[dict[str, Any]],
+    retry_policy: dict[str, Any] | None,
+    cap: float,
+    transport: Transport,
+    save: Callable[[], None],
+) -> bool:
+    """Reserve exact ready turns and commit intent before bounded creation."""
+    while (
+        sum(batch["status"] in ACTIVE for batch in state["batches"])
+        < config["execution"]["max_in_flight_batches"]
+    ):
+        busy = {
+            key
+            for batch in state["batches"]
+            if batch["status"] in ACTIVE
+            for key in batch["custom_ids"]
+        }
+        candidates = [item for item in permitted if item["custom_id"] not in busy]
+        if not state.get("first_formal_batch_verified"):
+            candidates = [
+                item
+                for item in candidates
+                if item["response_id"] in state["initial_validation_ids"]
+                and item["turn_index"] == 0
+            ]
+        if not candidates:
+            break
+        model = candidates[0]["model"]
+        role = roles[model]
+        available = (
+            cap
+            - state["usage"]["gemini"]["cost_usd"]
+            - active_reservations(state)
+            - reviewed_unknown_cost_reservations(state)
+        )
+        chosen: list[dict[str, Any]] = []
+        reservation = 0.0
+        for item in [c for c in candidates if c["model"] == model][
+            : config["execution"]["max_batch_requests"]
+        ]:
+            value = reservation_usd(item, role)
+            record = {"item": item, "body": request_body(item, role)}
+            if (
+                reservation + value > available
+                or len(json_bytes([r["body"] for r in chosen] + [record["body"]]))
+                > config["execution"]["inline_payload_max_bytes"]
+            ):
+                break
+            chosen.append(record)
+            reservation += value
+        if not chosen:
+            if not any(batch["status"] in ACTIVE for batch in state["batches"]):
+                state["blocked"] = {"type": "budget_cap_reached", "at": now()}
+                save()
+                return False
+            break
+        payload = [record["body"] for record in chosen]
+        digest = hashlib.sha256(
+            json_bytes({"model": model, "requests": payload})
+        ).hexdigest()
+        identifier = "conspire_gemini_" + digest[:24]
+        recovery_review_id = None
+        gate = state.get("reviewed_recovery_gate")
+        if gate and gate.get("status") == "pending":
+            recovery_review_id = gate["review_id"]
+            identifier += "_r" + stable_digest(
+                {"review_id": recovery_review_id}, length=12
+            )
+        if any(batch["local_id"] == identifier for batch in state["batches"]):
+            raise ValueError("Refusing to duplicate a previously prepared paid payload")
+        batch = {
+            "local_id": identifier,
+            "model": model,
+            "status": "prepared",
+            "request_sha256": digest,
+            "payload_file": f"batches/{identifier}.payload.json",
+            "manifest_file": f"batches/{identifier}.manifest.json",
+            "custom_ids": [r["item"]["custom_id"] for r in chosen],
+            "request_count": len(chosen),
+            "reservation_usd": reservation,
+            "prepared_at": now(),
+        }
+        if recovery_review_id:
+            batch["authorized_recovery_review_id"] = recovery_review_id
+        atomic_write(output / batch["payload_file"], payload)
+        atomic_write(output / batch["manifest_file"], chosen)
+        state["batches"].append(batch)
+        save()
+        if budget_exposure(state) > cap + 1e-8:
+            raise ValueError("Budget reservation exceeds authorized cap")
+        if (
+            submit_prepared_batch(
+                batch, output, plan, state, transport, save, retry_policy, cap
+            )
+            is None
+        ):
+            return False
+        print(
+            json.dumps(
+                {
+                    "event": "batch_submitted"
+                    if batch.get("status") == "accepted"
+                    else "creation_retry_scheduled",
+                    "model": model,
+                    "remote_id": batch.get("remote_id"),
+                    "requests": len(chosen),
+                    "reservation_usd": round(reservation, 6),
+                }
+            ),
+            flush=True,
+        )
+
+    return True
+
+
 def run(args: argparse.Namespace) -> int:
     config = read_json(args.config)
     plan = build_plan(config)
@@ -989,25 +1036,8 @@ def run(args: argparse.Namespace) -> int:
     output.mkdir(parents=True, exist_ok=True)
     with (output / "runner.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        original_state_sha256 = sha256_file(state_path) if state_path.exists() else None
-        state = read_json(state_path) if state_path.exists() else make_state(plan)
-        verify_seed_checkpoint(plan, state)
-        if retry_binding:
-            if state.get("execution_retry_policy") not in (None, retry_binding):
-                raise ValueError("The bound execution retry policy changed")
-            state["execution_retry_policy"] = retry_binding
-        if block_binding:
-            if state.get("execution_provider_block_policy") not in (
-                None,
-                block_binding,
-            ):
-                raise ValueError("The bound execution provider-block policy changed")
-            state["execution_provider_block_policy"] = block_binding
-        state.setdefault(
-            "initial_validation_ids",
-            initial_validation_ids(
-                plan, config["execution"]["first_submission_conditions_per_model"]
-            ),
+        state, original_state_sha256 = load_bound_checkpoint(
+            state_path, plan, config, retry_binding, block_binding
         )
 
         def save():
@@ -1073,155 +1103,11 @@ def run(args: argparse.Namespace) -> int:
             return 2
         roles = {role["model"]: role for role in plan["models"]}
         while True:
-            for identifier in [batch["local_id"] for batch in state["batches"]]:
-                batch = next(
-                    batch
-                    for batch in state["batches"]
-                    if batch["local_id"] == identifier
-                )
-                if batch["status"] in {
-                    "creating",
-                    "creation_unknown",
-                    "accounting_unknown",
-                }:
-                    state["blocked"] = {
-                        "type": "uncertain_batch_requires_review",
-                        "local_id": batch["local_id"],
-                        "at": now(),
-                    }
-                    save()
-                    return 2
-                if batch["status"] == "prepared":
-                    if (
-                        submit_prepared_batch(
-                            batch,
-                            output,
-                            plan,
-                            state,
-                            transport,
-                            save,
-                            retry_policy,
-                            cap,
-                        )
-                        is None
-                    ):
-                        return 2
-                if batch["status"] != "accepted":
-                    continue
-                try:
-                    remote = transport.retrieve(batch["remote_id"])
-                except Exception as error:
-                    state["last_poll_error"] = {
-                        "details": safe_error(error),
-                        "at": now(),
-                    }
-                    save()
-                    continue
-                batch.update(
-                    remote_status=str(remote.get("state") or "unknown"),
-                    last_polled_at=now(),
-                )
-                atomic_write(
-                    output / "batches" / (batch["local_id"] + ".remote.json"), remote
-                )
-                save()
-                if batch["remote_status"] not in TERMINAL:
-                    continue
-                try:
-                    records = transport.results(remote)
-                    atomic_write(
-                        output / "batches" / (batch["local_id"] + ".results.json"),
-                        records,
-                    )
-                    requests = read_json(output / batch["manifest_file"])
-                    validate_prepared_batch(
-                        batch,
-                        read_json(output / batch["payload_file"]),
-                        requests,
-                        plan,
-                        state,
-                    )
-                    resolved = resolve_results(batch, records, requests)
-                    errors = []
-                    unknown = False
-                    transaction = copy.deepcopy(state)
-                    for item, body in resolved:
-                        body["_batch_end_time"] = remote.get("end_time")
-                        result = apply_result(plan, transaction, item, body)
-                        unknown = unknown or result["cost_usd"] is None
-                        if not result["ok"]:
-                            errors.append(result["error"])
-                    transaction_batch = next(
-                        b
-                        for b in transaction["batches"]
-                        if b["local_id"] == batch["local_id"]
-                    )
-                    transaction_batch.update(
-                        status="accounting_unknown" if unknown else "completed",
-                        applied_at=now(),
-                        request_errors=len(errors),
-                    )
-                    state.clear()
-                    state.update(transaction)
-                    if errors:
-                        state["blocked"] = {
-                            "type": "paid_result_requires_review",
-                            "error_count": len(errors),
-                            "local_id": batch["local_id"],
-                            "at": now(),
-                        }
-                    if not errors and budget_exposure(state) > cap + 1e-8:
-                        state["blocked"] = {
-                            "type": "budget_invariant_breach",
-                            "at": now(),
-                        }
-                    save()
-                    if state.get("blocked"):
-                        if (
-                            retry_policy is None and block_policy is None
-                        ) or not automatic_recovery(
-                            plan, state, output, retry_policy, cap, save, block_policy
-                        ):
-                            return 2
-                    # No new submission is possible until the final accounting
-                    # (including old unknown-fee holds) is within the same cap.
-                    if budget_exposure(state) > cap + 1e-8:
-                        state["blocked"] = {
-                            "type": "budget_invariant_breach",
-                            "at": now(),
-                        }
-                        save()
-                        return 2
-                except Exception as error:
-                    state["blocked"] = {
-                        "type": "result_validation_requires_review",
-                        "local_id": batch["local_id"],
-                        "details": safe_error(error),
-                        "at": now(),
-                    }
-                    save()
-                    return 2
-            if not state.get("first_formal_batch_verified") and all(
-                state["conversations"][rid].get("provider_block")
-                or (
-                    state["conversations"][rid]["next_turn"] >= 1
-                    and not state["conversations"][rid].get("error")
-                )
-                for rid in state["initial_validation_ids"]
+            if not observe_and_apply_batches(
+                plan, state, output, retry_policy, block_policy, cap, transport, save
             ):
-                state["first_formal_batch_verified"] = True
-                save()
-                print(
-                    json.dumps(
-                        {
-                            "event": "first_formal_batch_verified",
-                            "retained_formal_conditions": len(
-                                state["initial_validation_ids"]
-                            ),
-                        }
-                    ),
-                    flush=True,
-                )
+                return 2
+            verify_initial_validation(state, save)
             pending = pending_items(plan, state)
             previous_gate = copy.deepcopy(state.get("reviewed_recovery_gate"))
             permitted = recovery_candidates(state, pending)
@@ -1230,179 +1116,20 @@ def run(args: argparse.Namespace) -> int:
             if not pending and not any(
                 batch["status"] in ACTIVE for batch in state["batches"]
             ):
-                summary = summarize(plan, state, cap)
-                if (
-                    not summary["terminal_coverage_complete"]
-                    or summary["completed_assistant_calls"]
-                    + summary["unanswered_assistant_turn_count"]
-                    != sum(len(c["user_turns"]) for c in plan["conditions"])
-                    or summary["errored_conversations"]
-                ):
-                    state["blocked"] = {
-                        "type": "incomplete_final_coverage",
-                        "at": now(),
-                    }
-                    save()
-                    return 2
-                verify_seed_checkpoint(plan, state)
-                final = output / "gemini_targets.json"
-                bundle = final_bundle(plan, state)
-                bundle["metadata"].update(
-                    creation_recovery_journal=copy.deepcopy(
-                        state.get("creation_recovery_journal", [])
-                    ),
-                    creation_attempt_ledger=[
-                        {
-                            "local_id": batch["local_id"],
-                            "request_sha256": batch["request_sha256"],
-                            "attempts": copy.deepcopy(
-                                batch.get("creation_attempts", [])
-                            ),
-                        }
-                        for batch in state["batches"]
-                        if batch.get("creation_attempts")
-                    ],
-                )
-                atomic_write(final, bundle)
-                atomic_write(
-                    output / "completed.json",
-                    {
-                        "ok": True,
-                        **summary,
-                        "plan_digest": plan["plan_digest"],
-                        "source_hashes": plan["source_hashes"],
-                        "seed_source": plan["seed_source"],
-                        "final_sha256": sha256_file(final),
-                        "finished_at": now(),
-                    },
-                )
-                print(
-                    json.dumps(
-                        {
-                            "event": "generation_terminal_coverage_complete",
-                            "complete_conversation_count": summary[
-                                "complete_conversation_count"
-                            ],
-                            "provider_blocked_count": summary["provider_blocked_count"],
-                            "cost_usd_at_reservation_rates": summary[
-                                "cost_usd_at_reservation_rates"
-                            ],
-                            "estimated_charge_usd": summary["estimated_charge_usd"],
-                        }
-                    ),
-                    flush=True,
-                )
-                return 0
-            while (
-                sum(batch["status"] in ACTIVE for batch in state["batches"])
-                < config["execution"]["max_in_flight_batches"]
+                return finalize_generation(plan, state, output, cap, save)
+            if not submit_available_batches(
+                plan,
+                state,
+                output,
+                config,
+                roles,
+                permitted,
+                retry_policy,
+                cap,
+                transport,
+                save,
             ):
-                busy = {
-                    key
-                    for batch in state["batches"]
-                    if batch["status"] in ACTIVE
-                    for key in batch["custom_ids"]
-                }
-                candidates = [
-                    item for item in permitted if item["custom_id"] not in busy
-                ]
-                if not state.get("first_formal_batch_verified"):
-                    candidates = [
-                        item
-                        for item in candidates
-                        if item["response_id"] in state["initial_validation_ids"]
-                        and item["turn_index"] == 0
-                    ]
-                if not candidates:
-                    break
-                model = candidates[0]["model"]
-                role = roles[model]
-                available = (
-                    cap
-                    - state["usage"]["gemini"]["cost_usd"]
-                    - active_reservations(state)
-                    - reviewed_unknown_cost_reservations(state)
-                )
-                chosen: list[dict[str, Any]] = []
-                reservation = 0.0
-                for item in [c for c in candidates if c["model"] == model][
-                    : config["execution"]["max_batch_requests"]
-                ]:
-                    value = reservation_usd(item, role)
-                    record = {"item": item, "body": request_body(item, role)}
-                    if (
-                        reservation + value > available
-                        or len(
-                            json_bytes([r["body"] for r in chosen] + [record["body"]])
-                        )
-                        > config["execution"]["inline_payload_max_bytes"]
-                    ):
-                        break
-                    chosen.append(record)
-                    reservation += value
-                if not chosen:
-                    if not any(batch["status"] in ACTIVE for batch in state["batches"]):
-                        state["blocked"] = {"type": "budget_cap_reached", "at": now()}
-                        save()
-                        return 2
-                    break
-                payload = [record["body"] for record in chosen]
-                digest = hashlib.sha256(
-                    json_bytes({"model": model, "requests": payload})
-                ).hexdigest()
-                identifier = "conspire_gemini_" + digest[:24]
-                recovery_review_id = None
-                gate = state.get("reviewed_recovery_gate")
-                if gate and gate.get("status") == "pending":
-                    recovery_review_id = gate["review_id"]
-                    identifier += "_r" + stable_digest(
-                        {"review_id": recovery_review_id}, length=12
-                    )
-                if any(batch["local_id"] == identifier for batch in state["batches"]):
-                    raise ValueError(
-                        "Refusing to duplicate a previously prepared paid payload"
-                    )
-                batch = {
-                    "local_id": identifier,
-                    "model": model,
-                    "status": "prepared",
-                    "request_sha256": digest,
-                    "payload_file": f"batches/{identifier}.payload.json",
-                    "manifest_file": f"batches/{identifier}.manifest.json",
-                    "custom_ids": [r["item"]["custom_id"] for r in chosen],
-                    "request_count": len(chosen),
-                    "reservation_usd": reservation,
-                    "prepared_at": now(),
-                }
-                if recovery_review_id:
-                    batch["authorized_recovery_review_id"] = recovery_review_id
-                atomic_write(output / batch["payload_file"], payload)
-                atomic_write(output / batch["manifest_file"], chosen)
-                state["batches"].append(batch)
-                save()
-                if budget_exposure(state) > cap + 1e-8:
-                    raise ValueError("Budget reservation exceeds authorized cap")
-                if (
-                    submit_prepared_batch(
-                        batch, output, plan, state, transport, save, retry_policy, cap
-                    )
-                    is None
-                ):
-                    return 2
-                print(
-                    json.dumps(
-                        {
-                            "event": "batch_submitted"
-                            if batch.get("status") == "accepted"
-                            else "creation_retry_scheduled",
-                            "model": model,
-                            "remote_id": batch.get("remote_id"),
-                            "requests": len(chosen),
-                            "reservation_usd": round(reservation, 6),
-                        }
-                    ),
-                    flush=True,
-                )
+                return 2
             if args.advance_once:
                 return 0
             time.sleep(

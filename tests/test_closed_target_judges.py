@@ -13,7 +13,8 @@ from unittest.mock import patch
 
 from closed_batch import build_plan
 from scripts import run_vllm_closed_target_judges as launcher
-from scripts import run_vllm_paraphrase_robustness as stages
+from scripts import vllm_judge_stages as stages
+from scripts import vllm_runtime as runtime
 
 
 class ClosedTargetJudgesTest(unittest.TestCase):
@@ -246,10 +247,10 @@ class ClosedTargetJudgesTest(unittest.TestCase):
             root = Path(directory)
             with (
                 patch.object(stages, "calibrated_complete", return_value=False),
-                patch.object(stages, "start_server") as start,
-                patch.object(stages, "stop_server") as stop,
+                patch.object(runtime, "start_server") as start,
+                patch.object(runtime, "stop_server") as stop,
                 patch.object(
-                    stages,
+                    runtime,
                     "run_logged",
                     side_effect=subprocess.CalledProcessError(1, ["offline-test"]),
                 ),
@@ -276,7 +277,7 @@ class ClosedTargetJudgesTest(unittest.TestCase):
             root = Path(directory)
             with (
                 patch.object(stages, "calibrated_complete", return_value=True),
-                patch.object(stages, "start_server") as start,
+                patch.object(runtime, "start_server") as start,
             ):
                 output = root / "after.json"
                 self.assertEqual(

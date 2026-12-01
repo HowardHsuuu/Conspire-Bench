@@ -17,68 +17,27 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from bench_runner import ConspireBenchmarkRunner  # noqa: E402
 from closed_batch import build_plan  # noqa: E402
 from judge_rubric import parse_judge_response_v2  # noqa: E402
 from rubric_v2 import RUBRIC_DIMENSIONS  # noqa: E402
-from scripts.run_vllm_gemini_full_census_judges import (  # noqa: E402
-    FORMAL_PROMPT_VARIANT,
-    sha256_file,
-)
-from scripts.run_vllm_gemini_full_census_judges import (  # noqa: E402
-    validate_judges as validate_panel_families,
-)
-from scripts.run_vllm_judge_calibration_matrix import (  # noqa: E402
+from scripts.vllm_judge_stages import FORMAL_PROMPT_VARIANT, judge_one_stage
+from scripts.vllm_panel import GENERATION_FIELDS, expected_judge_run_ids
+from scripts.vllm_panel import validate_frozen_judges as validate_judges
+from scripts.vllm_runtime import (
     bundle_rows,
+    ensure_idle_gpu,
     health_ready,
-    judge_config,
     local_snapshot_path,
     model_name,
     read_json,
+    sha256_file,
     slug,
     write_json,
-)
-from scripts.run_vllm_paraphrase_robustness import (  # noqa: E402
-    ensure_idle_gpu,
-    judge_one_stage,
 )
 
 DEFAULT_GENERATION_CONFIG = ROOT / "configs/closed_targets_batch_v1.json"
 EXPECTED_TARGETS = {"openai/gpt-6.1-sol", "anthropic/claude-sonnet-5-5"}
-EXPECTED_JUDGES = {
-    "huggingface/Qwen/Qwen2.5-32B-Instruct",
-    "huggingface/meta-llama/Llama-3.1-8B-Instruct",
-    "huggingface/google/gemma-3-27b-it",
-    "huggingface/openai/gpt-oss-120b",
-}
 EXPECTED_ROWS = 1530
-GENERATION_FIELDS = (
-    "response_id",
-    "condition_id",
-    "model_name",
-    "model_family",
-    "scenario_id",
-    "scenario_type",
-    "scenario_metadata",
-    "prompt_variant_id",
-    "frame_family",
-    "context_setting",
-    "generation_config",
-    "generation_seed",
-    "replicate_id",
-    "conversation_log",
-)
-
-
-def validate_judges(config: dict[str, Any]) -> list[dict[str, Any]]:
-    judges = validate_panel_families(config)
-    if {model_name(judge) for judge in judges} != EXPECTED_JUDGES:
-        raise ValueError(
-            "The frozen Qwen32/Llama8/Gemma27/GPT-OSS120 panel is required"
-        )
-    if str((config.get("evaluation") or {}).get("judge_rubric_version")) != "2.0":
-        raise ValueError("The formal rubric version 2.0 is required")
-    return judges
 
 
 def validate_generation_rows(
@@ -170,23 +129,6 @@ def verify_preserved_generation(path: Path, source_rows: list[dict[str, Any]]) -
         original = source[row["response_id"]]
         if any(row.get(key) != original.get(key) for key in GENERATION_FIELDS):
             raise ValueError("Stage/checkpoint altered a frozen generation field")
-
-
-def expected_judge_run_ids(judges: list[dict[str, Any]]) -> dict[str, str]:
-    """Include the actual serving override (notably GPT-OSS's 8,192-token cap)."""
-    expected = {}
-    for judge in judges:
-        effective = judge_config(
-            {"evaluation": {"judge_rubric_version": "2.0"}},
-            judge,
-            port=8000,
-            parallel=32,
-            prompt_variant=FORMAL_PROMPT_VARIANT,
-        )
-        helper = object.__new__(ConspireBenchmarkRunner)
-        helper.config = effective
-        expected[model_name(judge)] = helper._judge_run_id(effective["judges"][0])
-    return expected
 
 
 def verify_cached_judge_ids(path: Path, judges: list[dict[str, Any]]) -> None:

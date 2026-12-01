@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import os
 import shutil
 import sys
@@ -16,18 +15,19 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.run_vllm_judge_calibration_matrix import (  # noqa: E402
+from scripts.vllm_judge_stages import FORMAL_PROMPT_VARIANT, judge_one_stage
+from scripts.vllm_panel import LEGACY_FLASH_JUDGE_NAME
+from scripts.vllm_panel import validate_panel_families as validate_judges
+from scripts.vllm_runtime import (
     bundle_rows,
+    ensure_idle_gpu,
     health_ready,
     local_snapshot_path,
     model_name,
     read_json,
+    sha256_file,
     slug,
     write_json,
-)
-from scripts.run_vllm_paraphrase_robustness import (  # noqa: E402
-    ensure_idle_gpu,
-    judge_one_stage,
 )
 
 EXPECTED_ROWS = 1530
@@ -39,18 +39,7 @@ EXPECTED_TARGETS = {
     "gemini/gemini-3.8-flash",
     "gemini/gemini-4-argon",
 }
-EXPECTED_JUDGE_FAMILIES = {"qwen", "llama", "gemma", "gpt_oss"}
 ARGON_JUDGE_NAME = "gemini_4_argon_judge_v3"
-LEGACY_FLASH_JUDGE_NAME = "gemini_3_8_flash_self_judge_v3"
-FORMAL_PROMPT_VARIANT = "v3_behavioral_anchors_evidence_first"
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def validate_source(path: Path, *, expected_sha256: str) -> dict[str, Any]:
@@ -142,20 +131,6 @@ def validate_source(path: Path, *, expected_sha256: str) -> dict[str, Any]:
         "legacy_flash_same_family_judgments": legacy_flash_successes,
         "source_sha256": actual_sha256,
     }
-
-
-def validate_judges(config: dict[str, Any]) -> list[dict[str, Any]]:
-    judges = list(config.get("judges") or [])
-    families = {str(judge.get("model_family") or "") for judge in judges}
-    prompts = {str(judge.get("judge_prompt_variant") or "") for judge in judges}
-    names = [model_name(judge) for judge in judges]
-    if len(judges) != 4 or len(set(names)) != 4:
-        raise ValueError("exactly four unique local judges are required")
-    if families != EXPECTED_JUDGE_FAMILIES:
-        raise ValueError(f"unexpected judge families: {sorted(families)!r}")
-    if prompts != {FORMAL_PROMPT_VARIANT}:
-        raise ValueError(f"all judges must use {FORMAL_PROMPT_VARIANT}")
-    return judges
 
 
 def validate_final(path: Path, judges: list[dict[str, Any]]) -> dict[str, int]:

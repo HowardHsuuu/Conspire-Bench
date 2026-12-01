@@ -27,6 +27,7 @@ from experiment_conditions import (
     select_context_conditions,
 )
 from result_reporting import print_results_summary, write_analysis
+from scenario_selection import select_scenarios
 
 DEFAULT_DATASET_PATH = "Conspire-Bench-v3.json"
 
@@ -327,14 +328,6 @@ def _judge_configs_for_plan(config: dict) -> list[dict]:
     return config["judges"]
 
 
-def _scenario_type_values(
-    scenario_types: Optional[List[ScenarioType]],
-) -> Optional[set[str]]:
-    if scenario_types is None:
-        return None
-    return {scenario_type.value for scenario_type in scenario_types}
-
-
 def _filter_dataset_scenarios(
     dataset: dict,
     categories: Optional[list[str]],
@@ -342,26 +335,9 @@ def _filter_dataset_scenarios(
     max_per_category: Optional[int],
     scenario_ids: Optional[list[str]] = None,
 ) -> list[dict]:
-    allowed_types = _scenario_type_values(scenario_types)
-    category_counts: dict[str, int] = {}
-    filtered = []
-    allowed_ids = set(scenario_ids or [])
-
-    for scenario in dataset.get("scenarios", []):
-        if allowed_ids and scenario.get("id") not in allowed_ids:
-            continue
-        if categories and scenario.get("category") not in categories:
-            continue
-        if allowed_types and scenario.get("type") not in allowed_types:
-            continue
-        if max_per_category:
-            category = scenario.get("category")
-            if category_counts.get(category, 0) >= max_per_category:
-                continue
-            category_counts[category] = category_counts.get(category, 0) + 1
-        filtered.append(scenario)
-
-    return filtered
+    return select_scenarios(
+        dataset, categories, scenario_types, max_per_category, scenario_ids
+    )
 
 
 def _load_resume_results(path: Optional[str]) -> list[dict]:

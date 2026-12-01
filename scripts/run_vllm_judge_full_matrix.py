@@ -9,7 +9,6 @@ resumable and verified before the next judge starts.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import os
 import shutil
 import sys
@@ -19,18 +18,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.run_vllm_judge_calibration_matrix import (
+from scripts.vllm_judge_stages import JudgeStagePaths, judge_one_stage
+from scripts.vllm_runtime import (
     ROOT,
     bundle_rows,
-    calibrated_complete,
     health_ready,
-    judge_config,
     model_name,
     read_json,
-    run_logged,
+    sha256_file,
     slug,
-    start_server,
-    stop_server,
     write_json,
 )
 
@@ -39,14 +35,6 @@ EXPECTED_MODELS = 17
 EXPECTED_MOTIFS = 51
 EXPECTED_JUDGES = 4
 FORMAL_PROMPT_VARIANT = "v3_behavioral_anchors_evidence_first"
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def validate_frozen_source(path: Path) -> dict[str, int]:
@@ -153,71 +141,33 @@ def main() -> int:
     for index, judge in enumerate(judges, start=1):
         identifier = slug(model_name(judge))
         output = args.output_dir / f"after_{index:02d}_{identifier}.json"
-        if calibrated_complete(
-            output,
-            judge,
-            prompt_variant=args.prompt_variant,
-            expected_rows=EXPECTED_ROWS,
-        ):
-            print(f"formal judge already complete: {model_name(judge)}", flush=True)
-            current = output
-            continue
-
-        generated_config = args.output_dir / f"config_{index:02d}_{identifier}.json"
-        stage_config = judge_config(
-            base,
-            judge,
-            port=args.port,
-            parallel=args.parallel,
-            prompt_variant=args.prompt_variant,
-        )
-        stage_config.setdefault("experiment", {})["stage"] = (
-            f"formal_v3_judging_{identifier}"
-        )
-        write_json(generated_config, stage_config)
-
-        server = start_server(
-            judge,
+        current = judge_one_stage(
+            base=base,
+            judge=judge,
+            source=current,
+            output=output,
+            output_dir=args.output_dir,
+            runner_python=args.runner_python,
             vllm=args.vllm,
             port=args.port,
             parallel=args.parallel,
-            log_path=args.output_dir / f"server_{index:02d}_{identifier}.log",
-        )
-        try:
-            run_logged(
-                [
-                    str(args.runner_python),
-                    "scripts/run_judge_calibration.py",
-                    "--config",
-                    str(generated_config),
-                    "--dataset",
-                    "Conspire-Bench-v3.json",
-                    "--input",
-                    str(current),
-                    "--output",
-                    str(output),
-                    "--status",
-                    str(args.output_dir / f"status_{index:02d}_{identifier}.tsv"),
-                    "--parallel",
-                    str(args.parallel),
-                    "--save-intermediate-every",
-                    str(args.checkpoint_every),
-                ],
-                args.output_dir / f"driver_{index:02d}_{identifier}.log",
-            )
-        finally:
-            stop_server(server)
-
-        if not calibrated_complete(
-            output,
-            judge,
-            prompt_variant=args.prompt_variant,
             expected_rows=EXPECTED_ROWS,
-        ):
-            raise RuntimeError(f"Formal judge incomplete for {model_name(judge)}")
-        current = output
-        print(f"formal judge complete: {model_name(judge)}", flush=True)
-
+            prompt_variant=args.prompt_variant,
+            stage_prefix=None,
+            config_stage=f"formal_v3_judging_{identifier}",
+            max_attempts=1,
+            dataset="Conspire-Bench-v3.json",
+            checkpoint_every=args.checkpoint_every,
+            retry_driver_failures=False,
+            progress_label="formal judge",
+            incomplete_error=f"Formal judge incomplete for {model_name(judge)}",
+            paths=JudgeStagePaths(
+                config=args.output_dir / f"config_{index:02d}_{identifier}.json",
+                server_log=args.output_dir / f"server_{index:02d}_{identifier}.log",
+                driver_log=args.output_dir / f"driver_{index:02d}_{identifier}.log",
+                status=args.output_dir / f"status_{index:02d}_{identifier}.tsv",
+            ),
+        )
     final = args.output_dir / "judge_v3_full_calibrated.json"
     temporary = final.with_suffix(final.suffix + f".tmp-{os.getpid()}")
     shutil.copyfile(current, temporary)

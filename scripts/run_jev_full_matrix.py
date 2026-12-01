@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import fcntl
-import hashlib
 import json
 import logging
 import os
@@ -14,7 +13,7 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, Mapping, Sequence, cast
+from typing import TYPE_CHECKING, Any, Mapping, Sequence, cast
 
 if TYPE_CHECKING:
     from typesafe_sdk import Questions
@@ -37,33 +36,28 @@ from jev_judge import (  # noqa: E402
     jev_prompt_digest,
     parse_jev_response,
 )
+from jev_runtime import (  # noqa: E402
+    load_latest_records,
+    load_physical_attempts,
+    response_to_wire,
+)
 from rubric_v2 import RUBRIC_VERSION  # noqa: E402
+from runner_persistence import (  # noqa: E402
+    append_jsonl as append_record,
+)
+from runner_persistence import (
+    read_json,
+    sha256_file,
+    write_pretty_json,
+)
 
 DEFAULT_CONFIG = ROOT / "configs" / "jev_full_matrix_v1.json"
 CONSENT_FLAG = "I_CONFIRM_TYPESAFE_EXTERNAL_DATA_TRANSMISSION"
 ALLOWED_MODELS = {"jev-1.13.0", "jev-1.14.0"}
 
 
-def read_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
 def write_json(path: Path, value: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + f".tmp-{os.getpid()}")
-    temporary.write_text(
-        json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(path)
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    write_pretty_json(path, value, temporary_suffix=f".tmp-{os.getpid()}")
 
 
 def source_rows_and_coverage(
@@ -91,7 +85,7 @@ def source_rows_and_coverage(
     if len(rows) != int(source["expected_items"]):
         raise ValueError("source planned-item count differs from the frozen design")
     if source.get("allow_terminal_provider_blocks") is True:
-        from scripts.run_vllm_gemini_target_judges import validate_source
+        from generation_provenance import validate_source
 
         plan_sha = source.get("generation_plan_sha256")
         if not plan_sha:
@@ -209,93 +203,12 @@ def build_manifest(
     return manifest
 
 
-def response_to_wire(response: Any) -> dict[str, Any]:
-    if hasattr(response, "model_dump"):
-        value = response.model_dump(mode="json")
-    elif isinstance(response, dict):
-        value = response
-    else:
-        raise TypeError("TypeSafe SDK returned an unsupported response object")
-    if not isinstance(value, dict):
-        raise TypeError("serialized TypeSafe response must be an object")
-    return value
-
-
 def safe_error(error: BaseException) -> dict[str, Any]:
     result: dict[str, Any] = {"type": type(error).__name__}
     status = getattr(error, "status", getattr(error, "status_code", None))
     if isinstance(status, int) and not isinstance(status, bool):
         result["http_status"] = status
     return result
-
-
-def load_latest_records(path: Path) -> tuple[dict[str, dict[str, Any]], int]:
-    latest: dict[str, dict[str, Any]] = {}
-    line_count = 0
-    if not path.exists():
-        return latest, line_count
-    with path.open(encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, start=1):
-            if not line.strip():
-                continue
-            line_count += 1
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError as error:
-                raise ValueError(
-                    f"invalid checkpoint JSON on line {line_number}"
-                ) from error
-            result_id = str(record.get("result_id") or "")
-            if not result_id:
-                raise ValueError(f"checkpoint line {line_number} lacks result_id")
-            latest[result_id] = record
-    return latest, line_count
-
-
-def load_physical_attempts(path: Path) -> Counter[str]:
-    """Count durable call intents, including pre-intent legacy attempts."""
-    attempts: Counter[str] = Counter()
-    waiting_for_terminal: set[str] = set()
-    if not path.exists():
-        return attempts
-    with path.open(encoding="utf-8") as handle:
-        for line in handle:
-            if not line.strip():
-                continue
-            record = json.loads(line)
-            result_id = str(record.get("result_id") or "")
-            if not result_id:
-                raise ValueError("checkpoint attempt record lacks result_id")
-            if record.get("status") == "in_flight":
-                attempts[result_id] += 1
-                waiting_for_terminal.add(result_id)
-            elif result_id in waiting_for_terminal:
-                waiting_for_terminal.discard(result_id)
-            else:
-                legacy = record.get("attempts", 1)
-                if (
-                    isinstance(legacy, bool)
-                    or not isinstance(legacy, int)
-                    or legacy < 1
-                ):
-                    raise ValueError("checkpoint has an invalid physical-attempt count")
-                attempts[result_id] += legacy
-    return attempts
-
-
-def append_record(handle: BinaryIO, record: Mapping[str, Any]) -> None:
-    encoded = (
-        json.dumps(
-            record,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        + "\n"
-    ).encode("utf-8")
-    handle.write(encoded)
-    handle.flush()
-    os.fsync(handle.fileno())
 
 
 def validate_or_write_manifest(

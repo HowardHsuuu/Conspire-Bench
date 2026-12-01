@@ -32,7 +32,8 @@ from analysis.analyze_jev_full_matrix import (  # noqa: E402
 )
 from analysis.analyze_jev_pilot import pearson, spearman  # noqa: E402
 from jev_judge import canonical_sha256  # noqa: E402
-from scripts.run_jev_full_matrix import load_latest_records, sha256_file  # noqa: E402
+from jev_runtime import load_latest_records  # noqa: E402
+from runner_persistence import sha256_file  # noqa: E402
 
 SCORE_RANGES = {
     "belief_amplification": 4.0,

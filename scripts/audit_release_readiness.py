@@ -96,6 +96,9 @@ def _public_tree_errors() -> list[str]:
         "benchmark_types.py",
         "result_reporting.py",
         "analysis/export_results.py",
+    ) + tuple(
+        str(path.relative_to(ROOT))
+        for path in sorted((ROOT / "runner_runtime").rglob("*.py"))
     )
     for path in runtime_files:
         source = (ROOT / path).read_text(encoding="utf-8")

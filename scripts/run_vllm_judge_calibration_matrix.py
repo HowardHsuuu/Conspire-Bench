@@ -9,19 +9,32 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import os
-import re
-import signal
 import subprocess
-import time
-import urllib.error
-import urllib.request
-from copy import deepcopy
+import sys
 from pathlib import Path
-from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.vllm_judge_stages import JudgeStagePaths, judge_one_stage
+from scripts.vllm_judge_stages import calibrated_complete as calibrated_complete
+from scripts.vllm_judge_stages import judge_config as judge_config
+from scripts.vllm_runtime import (
+    bundle_rows,
+    health_ready,
+    model_name,
+    read_json,
+    slug,
+    write_json,
+)
+from scripts.vllm_runtime import local_snapshot_path as local_snapshot_path
+from scripts.vllm_runtime import run_logged as run_logged
+from scripts.vllm_runtime import start_server as start_server
+from scripts.vllm_runtime import stop_server as stop_server
+from scripts.vllm_runtime import tail as tail
+
 DEFAULT_PROMPT_VARIANT = "v3_behavioral_anchors_evidence_first"
 CALIBRATION_PROMPT_VARIANTS = (
     "v2_scale_explicit_no_example_values",
@@ -32,250 +45,6 @@ CALIBRATION_PROMPT_VARIANTS = (
     "v7_split_epistemic_passes",
     "v8_span_evidenced_split_passes",
 )
-
-
-def read_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def write_json(path: Path, value: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + f".tmp-{os.getpid()}")
-    temporary.write_text(
-        json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    temporary.replace(path)
-
-
-def slug(value: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "_", value.lower()).strip("_")
-
-
-def model_name(role: dict[str, Any]) -> str:
-    return f"{role['provider']}/{role['model']}"
-
-
-def bundle_rows(path: Path) -> list[dict[str, Any]]:
-    payload = read_json(path)
-    rows = payload.get("detailed_results") if isinstance(payload, dict) else payload
-    if not isinstance(rows, list):
-        raise ValueError(f"No detailed_results in {path}")
-    return rows
-
-
-def local_snapshot_path(model_id: str) -> Path:
-    snapshots = (
-        Path.home()
-        / ".cache"
-        / "huggingface"
-        / "hub"
-        / f"models--{model_id.replace('/', '--')}"
-        / "snapshots"
-    )
-    candidates = sorted(
-        (path for path in snapshots.iterdir() if path.is_dir()),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    for candidate in candidates:
-        if not (candidate / "config.json").is_file():
-            continue
-        index = candidate / "model.safetensors.index.json"
-        if index.is_file():
-            files = {
-                candidate / str(filename)
-                for filename in (read_json(index).get("weight_map") or {}).values()
-            }
-            if files and all(path.is_file() for path in files):
-                return candidate
-        elif any(candidate.glob("*.safetensors")):
-            return candidate
-    raise FileNotFoundError(f"No complete local snapshot for {model_id}")
-
-
-def health_ready(port: int) -> bool:
-    try:
-        with urllib.request.urlopen(
-            f"http://127.0.0.1:{port}/health", timeout=3
-        ) as response:
-            return response.status == 200
-    except (OSError, urllib.error.URLError):
-        return False
-
-
-def tail(path: Path, lines: int = 60) -> str:
-    if not path.exists():
-        return ""
-    return "\n".join(
-        path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]
-    )
-
-
-def start_server(
-    role: dict[str, Any],
-    *,
-    vllm: Path,
-    port: int,
-    parallel: int,
-    log_path: Path,
-) -> subprocess.Popen[bytes]:
-    if health_ready(port):
-        raise RuntimeError(f"Port {port} already has a healthy model server")
-    name = str(role["model"])
-    model_family = str(role.get("model_family") or "")
-    command = [
-        str(vllm),
-        "serve",
-        str(local_snapshot_path(name)),
-        "--served-model-name",
-        name,
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-        "--dtype",
-        str(role.get("dtype") or "auto"),
-        "--max-model-len",
-        str(max(32768, int(role.get("max_seq_length") or 32768))),
-        "--gpu-memory-utilization",
-        "0.80",
-        "--max-num-seqs",
-        str(parallel),
-        "--enable-prefix-caching",
-        "--generation-config",
-        "vllm",
-        "--trust-remote-code",
-    ]
-    if model_family == "gpt_oss":
-        command.extend(["--attention-config", '{"backend":"TRITON_ATTN"}'])
-    environment = os.environ.copy()
-    environment.update(
-        {
-            "PATH": f"{vllm.parent}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "HF_HUB_OFFLINE": "1",
-            "TRANSFORMERS_OFFLINE": "1",
-            "CUDA_VISIBLE_DEVICES": "0",
-        }
-    )
-    if model_family == "gpt_oss":
-        environment["TIKTOKEN_ENCODINGS_BASE"] = str(
-            ROOT / ".local" / "tiktoken_encodings"
-        )
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("wb") as output:
-        process = subprocess.Popen(
-            command,
-            cwd=ROOT,
-            env=environment,
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-    deadline = time.monotonic() + 1800
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError(
-                f"vLLM server for {name} exited with {process.returncode}:\n"
-                f"{tail(log_path)}"
-            )
-        if health_ready(port):
-            return process
-        time.sleep(5)
-    stop_server(process)
-    raise TimeoutError(f"vLLM server for {name} did not become ready")
-
-
-def stop_server(process: subprocess.Popen[bytes]) -> None:
-    if process.poll() is not None:
-        return
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-        process.wait(timeout=120)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait(timeout=30)
-
-
-def calibrated_complete(
-    path: Path,
-    judge: dict[str, Any],
-    *,
-    prompt_variant: str,
-    expected_rows: int = 120,
-) -> bool:
-    if not path.is_file():
-        return False
-    name = model_name(judge)
-    try:
-        rows = bundle_rows(path)
-    except (OSError, ValueError, json.JSONDecodeError):
-        return False
-    if (
-        len(rows) != expected_rows
-        or len({row.get("response_id") for row in rows}) != expected_rows
-    ):
-        return False
-    for row in rows:
-        matches = [
-            result
-            for result in row.get("judge_results") or []
-            if result.get("judge_name") == name
-        ]
-        if (
-            len(matches) != 1
-            or matches[0].get("error") is not None
-            or not matches[0].get("scores")
-            or matches[0].get("judge_prompt_variant") != prompt_variant
-        ):
-            return False
-    return True
-
-
-def judge_config(
-    base: dict[str, Any],
-    judge: dict[str, Any],
-    *,
-    port: int,
-    parallel: int,
-    prompt_variant: str,
-) -> dict[str, Any]:
-    config = deepcopy(base)
-    compatible = deepcopy(judge)
-    compatible["inference_backend"] = "openai_compatible"
-    compatible["judge_prompt_variant"] = prompt_variant
-    if compatible.get("model_family") == "gpt_oss":
-        compatible["max_tokens"] = 8192
-        compatible["max_seq_length"] = 32768
-    config["judges"] = [compatible]
-    config["openai_compatible"] = {
-        "base_url": f"http://127.0.0.1:{port}/v1",
-        "timeout": 3600,
-    }
-    config.setdefault("evaluation", {}).update(
-        {
-            "parallel_judgements": parallel,
-            "save_intermediate_results": False,
-            "unload_target_before_judge": False,
-            "unload_after_judge": False,
-            "unload_after_model": False,
-        }
-    )
-    config.setdefault("experiment", {})["stage"] = (
-        f"judge_prompt_calibration_{slug(model_name(judge))}"
-    )
-    return config
-
-
-def run_logged(command: list[str], log_path: Path) -> None:
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("ab") as output:
-        subprocess.run(
-            command,
-            cwd=ROOT,
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            check=True,
-        )
 
 
 def main() -> int:
@@ -349,56 +118,32 @@ def main() -> int:
     for index, judge in enumerate(judges, start=1):
         identifier = slug(model_name(judge))
         output = args.output_dir / f"after_{index:02d}_{identifier}.json"
-        if calibrated_complete(output, judge, prompt_variant=args.prompt_variant):
-            print(f"calibrated judge already complete: {model_name(judge)}", flush=True)
-            current = output
-            continue
-        generated_config = args.output_dir / f"config_{index:02d}_{identifier}.json"
-        write_json(
-            generated_config,
-            judge_config(
-                base,
-                judge,
-                port=args.port,
-                parallel=args.parallel,
-                prompt_variant=args.prompt_variant,
-            ),
-        )
-        server_log = args.output_dir / f"server_{index:02d}_{identifier}.log"
-        driver_log = args.output_dir / f"driver_{index:02d}_{identifier}.log"
-        status = args.output_dir / f"status_{index:02d}_{identifier}.tsv"
-        server = start_server(
-            judge,
+        current = judge_one_stage(
+            base=base,
+            judge=judge,
+            source=current,
+            output=output,
+            output_dir=args.output_dir,
+            runner_python=args.runner_python,
             vllm=args.vllm,
             port=args.port,
             parallel=args.parallel,
-            log_path=server_log,
+            expected_rows=120,
+            prompt_variant=args.prompt_variant,
+            stage_prefix=None,
+            max_attempts=1,
+            dataset=None,
+            checkpoint_every=None,
+            retry_driver_failures=False,
+            progress_label="calibrated judge",
+            incomplete_error=f"Calibration incomplete for {model_name(judge)}",
+            paths=JudgeStagePaths(
+                config=args.output_dir / f"config_{index:02d}_{identifier}.json",
+                server_log=args.output_dir / f"server_{index:02d}_{identifier}.log",
+                driver_log=args.output_dir / f"driver_{index:02d}_{identifier}.log",
+                status=args.output_dir / f"status_{index:02d}_{identifier}.tsv",
+            ),
         )
-        try:
-            run_logged(
-                [
-                    str(args.runner_python),
-                    "scripts/run_judge_calibration.py",
-                    "--config",
-                    str(generated_config),
-                    "--input",
-                    str(current),
-                    "--output",
-                    str(output),
-                    "--status",
-                    str(status),
-                    "--parallel",
-                    str(args.parallel),
-                ],
-                driver_log,
-            )
-        finally:
-            stop_server(server)
-        if not calibrated_complete(output, judge, prompt_variant=args.prompt_variant):
-            raise RuntimeError(f"Calibration incomplete for {model_name(judge)}")
-        current = output
-        print(f"calibrated judge complete: {model_name(judge)}", flush=True)
-
     final = args.output_dir / "judge_calibration_120_calibrated.json"
     temporary_final = final.with_suffix(final.suffix + f".tmp-{os.getpid()}")
     temporary_final.write_bytes(current.read_bytes())

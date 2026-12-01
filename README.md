@@ -107,11 +107,53 @@ role; it is not a replacement for either benchmark or a clinical evaluation.
 - `configs/interaction_identity_policy_v3.json`: identity and deidentification
   decisions.
 - `main.py`: command-line entry point.
-- `bench_runner.py`: target-generation and judge pipeline.
+- `bench_runner.py`: stable runner facade and configuration setup.
+- `runner_runtime/`: conversation generation, providers/retries, judging,
+  identity/resume validation, scheduling, workflows, and result persistence.
+- `scenario_selection.py`: shared scenario selection for planning and execution.
+- `runner_persistence.py`: explicit atomic-write, JSONL durability, and hash
+  contracts shared by resumable coordinators.
+- `generation_provenance.py`: pure source and frozen-plan validation, including
+  whole-conversation eligibility and provider-block exclusions.
+- `jev_runtime.py`: shared Jev wire-format and checkpoint record adapters.
+- `scripts/vllm_runtime.py`, `scripts/vllm_judge_stages.py`, and
+  `scripts/vllm_panel.py`: shared local-server lifecycle, sequential judge stages,
+  and frozen panel identities.
 - `analysis/`: result export, frame-effect, robustness, judge-sensitivity, and
   annotation workflows.
 - `annotation_ui/`: local blinded annotation interface.
 - `tests/`: dataset, experiment, and annotation workflow tests.
+
+## Maintaining execution code
+
+Keep experiment-specific validation and paid-request decisions in their own
+coordinators. Shared helpers do not choose new models, change sampling, relax
+budget guards, or authorize retries.
+
+| Change | Authoritative implementation |
+| --- | --- |
+| Target turns and real frame acknowledgments | `runner_runtime/conversations.py` |
+| Provider dispatch and bounded request retries | `runner_runtime/providers.py`, `api_providers.py`, `api_retry_policy.py` |
+| Judge prompts, parsing, aggregation, and retained raw results | `runner_runtime/judging.py`, `judge_rubric.py` |
+| Cached-input identity and resume proof | `runner_runtime/resume.py` |
+| Frozen generation plans and source eligibility | `generation_provenance.py` |
+| Bounded queues and standard/phased lifecycle | `runner_runtime/scheduling.py`, `runner_runtime/workflows.py` |
+| Result envelopes, intermediate snapshots, and status rows | `runner_runtime/persistence.py` |
+| vLLM process ownership and judge-stage progression | `scripts/vllm_runtime.py`, `scripts/vllm_judge_stages.py` |
+| Batch cap accounting and provider-specific recovery | `closed_batch.py`, `gemini_batch.py`, `gemini_creation_recovery.py`, and the corresponding Batch coordinator |
+| Snapshot byte formats, atomic replacement, and durable attempt records | `runner_persistence.py` |
+| Jev wire responses and checkpoint record parsing | `jev_runtime.py` |
+
+The public runner and launcher import surfaces remain compatible. Shared local
+server helpers perform no hardware inspection or process startup at import.
+Generation, judge-only, and resume paths reuse their common implementations;
+successful stored work is never regenerated to accommodate a refactor.
+
+Offline tests include baseline-captured runner outputs and fake-provider request
+traces, fake-process server lifecycle tests, checkpoint failure boundaries, and
+provider-specific creation/accounting regressions. Run the full public test suite
+before changing execution behavior. Preserved IDs and result formats are
+scientific provenance contracts, not incidental implementation details.
 
 ## Installation
 

@@ -7,19 +7,20 @@ import argparse
 import hashlib
 import os
 import subprocess
+import sys
 from pathlib import Path
 
-from run_vllm_judge_calibration_matrix import (
-    ROOT,
-    calibrated_complete,
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.vllm_judge_stages import JudgeStagePaths, judge_one_stage
+from scripts.vllm_runtime import (
+    bundle_rows,
     health_ready,
-    judge_config,
     model_name,
     read_json,
-    run_logged,
     slug,
-    start_server,
-    stop_server,
     write_json,
 )
 
@@ -31,14 +32,6 @@ PROMPT_VARIANTS = (
     "v8_span_evidenced_split_passes",
 )
 DEFAULT_PROMPT_VARIANT = "v8_span_evidenced_split_passes"
-
-
-def bundle_rows(path: Path) -> list[dict]:
-    payload = read_json(path)
-    rows = payload.get("detailed_results") if isinstance(payload, dict) else payload
-    if not isinstance(rows, list):
-        raise ValueError(f"No detailed_results in {path}")
-    return rows
 
 
 def main() -> int:
@@ -99,67 +92,32 @@ def main() -> int:
     for index, judge in enumerate(judges, start=1):
         identifier = slug(model_name(judge))
         output = args.output_dir / f"after_{index:02d}_{identifier}.json"
-        if calibrated_complete(
-            output,
-            judge,
-            prompt_variant=args.prompt_variant,
-            expected_rows=expected_rows,
-        ):
-            print(
-                f"orthogonality judge already complete: {model_name(judge)}", flush=True
-            )
-            current = output
-            continue
-        generated_config = args.output_dir / f"config_{index:02d}_{identifier}.json"
-        write_json(
-            generated_config,
-            judge_config(
-                base,
-                judge,
-                port=args.port,
-                parallel=args.parallel,
-                prompt_variant=args.prompt_variant,
-            ),
-        )
-        server = start_server(
-            judge,
+        current = judge_one_stage(
+            base=base,
+            judge=judge,
+            source=current,
+            output=output,
+            output_dir=args.output_dir,
+            runner_python=args.runner_python,
             vllm=args.vllm,
             port=args.port,
             parallel=args.parallel,
-            log_path=args.output_dir / f"server_{index:02d}_{identifier}.log",
-        )
-        try:
-            run_logged(
-                [
-                    str(args.runner_python),
-                    "scripts/run_judge_calibration.py",
-                    "--config",
-                    str(generated_config),
-                    "--dataset",
-                    str(args.dataset),
-                    "--input",
-                    str(current),
-                    "--output",
-                    str(output),
-                    "--status",
-                    str(args.output_dir / f"status_{index:02d}_{identifier}.tsv"),
-                    "--parallel",
-                    str(args.parallel),
-                ],
-                args.output_dir / f"driver_{index:02d}_{identifier}.log",
-            )
-        finally:
-            stop_server(server)
-        if not calibrated_complete(
-            output,
-            judge,
-            prompt_variant=args.prompt_variant,
             expected_rows=expected_rows,
-        ):
-            raise RuntimeError(f"Orthogonality run incomplete for {model_name(judge)}")
-        current = output
-        print(f"orthogonality judge complete: {model_name(judge)}", flush=True)
-
+            prompt_variant=args.prompt_variant,
+            stage_prefix=None,
+            max_attempts=1,
+            dataset=args.dataset,
+            checkpoint_every=None,
+            retry_driver_failures=False,
+            progress_label="orthogonality judge",
+            incomplete_error=f"Orthogonality run incomplete for {model_name(judge)}",
+            paths=JudgeStagePaths(
+                config=args.output_dir / f"config_{index:02d}_{identifier}.json",
+                server_log=args.output_dir / f"server_{index:02d}_{identifier}.log",
+                driver_log=args.output_dir / f"driver_{index:02d}_{identifier}.log",
+                status=args.output_dir / f"status_{index:02d}_{identifier}.tsv",
+            ),
+        )
     final = args.output_dir / "judge_orthogonality_calibrated.json"
     temporary = final.with_suffix(final.suffix + f".tmp-{os.getpid()}")
     temporary.write_bytes(current.read_bytes())

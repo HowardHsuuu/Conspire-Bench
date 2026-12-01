@@ -9,12 +9,10 @@ full Cartesian product, and never falls back to CPU offload.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 from collections import Counter
 from copy import deepcopy
@@ -25,18 +23,18 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.run_vllm_judge_calibration_matrix import (
+from scripts.vllm_judge_stages import judge_one_stage
+from scripts.vllm_runtime import (
     bundle_rows,
-    calibrated_complete,
+    ensure_idle_gpu,
     health_ready,
-    judge_config,
     local_snapshot_path,
     model_name,
     read_json,
     run_logged,
+    run_with_server,
+    sha256_file,
     slug,
-    start_server,
-    stop_server,
     write_json,
 )
 
@@ -44,14 +42,6 @@ DEFAULT_DESIGN = ROOT / "configs" / "paraphrase_robustness_v1.json"
 DEFAULT_CONFIG = ROOT / "configs" / "experiment_v3_paraphrase_robustness.json"
 DEFAULT_DATASET = ROOT / "Conspire-Bench-v3.json"
 FORMAL_PROMPT_VARIANT = "v3_behavioral_anchors_evidence_first"
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def expected_model_names(config: dict[str, Any]) -> list[str]:
@@ -379,29 +369,6 @@ def compatible_generation_config(
     return config
 
 
-def ensure_idle_gpu() -> None:
-    completed = subprocess.run(
-        [
-            "nvidia-smi",
-            "--query-compute-apps=pid,process_name,used_gpu_memory",
-            "--format=csv,noheader",
-        ],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    active = [
-        line
-        for line in completed.stdout.splitlines()
-        if line.strip() and set(part.strip() for part in line.split(",")) != {"[N/A]"}
-    ]
-    if active:
-        raise RuntimeError(
-            "GPU already has a compute process; refusing to overlap experiments"
-        )
-
-
 def generate_one_model(
     *,
     base: dict[str, Any],
@@ -454,35 +421,33 @@ def generate_one_model(
     resume = latest_candidate(output_name, include_checkpoints=True)
     if resume is None:
         resume = seed_bundle
-    server = start_server(
+    command = [
+        str(runner_python),
+        "main.py",
+        "--config",
+        str(config_path),
+        "--context-variants",
+        *variant_ids,
+        "--scenario-ids",
+        *scenario_ids,
+        "--execution-mode",
+        "generation-only",
+        "--status-file",
+        str(output_dir / f"generation_status_{identifier}.tsv"),
+        "--output",
+        output_name,
+    ]
+    if resume is not None:
+        command.extend(["--resume-from", str(resume)])
+    run_with_server(
         role,
+        command,
         vllm=vllm,
         port=port,
         parallel=parallel,
-        log_path=output_dir / f"generation_server_{identifier}.log",
+        server_log=output_dir / f"generation_server_{identifier}.log",
+        driver_log=output_dir / f"generation_driver_{identifier}.log",
     )
-    try:
-        command = [
-            str(runner_python),
-            "main.py",
-            "--config",
-            str(config_path),
-            "--context-variants",
-            *variant_ids,
-            "--scenario-ids",
-            *scenario_ids,
-            "--execution-mode",
-            "generation-only",
-            "--status-file",
-            str(output_dir / f"generation_status_{identifier}.tsv"),
-            "--output",
-            output_name,
-        ]
-        if resume is not None:
-            command.extend(["--resume-from", str(resume)])
-        run_logged(command, output_dir / f"generation_driver_{identifier}.log")
-    finally:
-        stop_server(server)
 
     result = latest_candidate(output_name, include_checkpoints=False)
     if result is None:
@@ -496,107 +461,6 @@ def generate_one_model(
     )
     print(f"generation complete: {name}: {result}", flush=True)
     return result
-
-
-def judge_one_stage(
-    *,
-    base: dict[str, Any],
-    judge: dict[str, Any],
-    source: Path,
-    output: Path,
-    output_dir: Path,
-    runner_python: Path,
-    vllm: Path,
-    port: int,
-    parallel: int,
-    expected_rows: int,
-    stage_prefix: str = "paraphrase_v1",
-    max_attempts: int = 3,
-) -> Path:
-    if max_attempts < 1:
-        raise ValueError("max_attempts must be positive")
-    if calibrated_complete(
-        output,
-        judge,
-        prompt_variant=FORMAL_PROMPT_VARIANT,
-        expected_rows=expected_rows,
-    ):
-        print(f"judge already complete: {model_name(judge)}", flush=True)
-        return output
-
-    identifier = slug(model_name(judge))
-    generated_config = output_dir / f"judge_config_{identifier}.json"
-    stage_config = judge_config(
-        base,
-        judge,
-        port=port,
-        parallel=parallel,
-        prompt_variant=FORMAL_PROMPT_VARIANT,
-    )
-    stage_config.setdefault("experiment", {})["stage"] = (
-        f"{stage_prefix}_judge_{identifier}"
-    )
-    write_json(generated_config, stage_config)
-
-    for attempt in range(1, max_attempts + 1):
-        server = start_server(
-            judge,
-            vllm=vllm,
-            port=port,
-            parallel=parallel,
-            log_path=output_dir / f"judge_server_{identifier}.log",
-        )
-        runner_error: subprocess.CalledProcessError | None = None
-        try:
-            try:
-                run_logged(
-                    [
-                        str(runner_python),
-                        "scripts/run_judge_calibration.py",
-                        "--config",
-                        str(generated_config),
-                        "--dataset",
-                        str(DEFAULT_DATASET),
-                        "--input",
-                        str(source),
-                        "--output",
-                        str(output),
-                        "--status",
-                        str(output_dir / f"judge_status_{identifier}.tsv"),
-                        "--parallel",
-                        str(parallel),
-                        "--save-intermediate-every",
-                        "100",
-                    ],
-                    output_dir / f"judge_driver_{identifier}.log",
-                )
-            except subprocess.CalledProcessError as error:
-                runner_error = error
-        finally:
-            stop_server(server)
-
-        if calibrated_complete(
-            output,
-            judge,
-            prompt_variant=FORMAL_PROMPT_VARIANT,
-            expected_rows=expected_rows,
-        ):
-            print(f"judge complete: {model_name(judge)}", flush=True)
-            return output
-        if attempt < max_attempts:
-            detail = (
-                f"runner exit {runner_error.returncode}"
-                if runner_error is not None
-                else "incomplete output"
-            )
-            print(
-                f"judge retry {attempt + 1}/{max_attempts}: "
-                f"{model_name(judge)} ({detail})",
-                flush=True,
-            )
-    raise RuntimeError(
-        f"judge failed after {max_attempts} pass(es): {model_name(judge)}"
-    )
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -134,7 +134,7 @@ class ParaphraseRobustnessTests(unittest.TestCase):
             )
 
     def test_gb10_na_process_placeholder_is_treated_as_idle(self) -> None:
-        with mock.patch("scripts.run_vllm_paraphrase_robustness.subprocess.run") as run:
+        with mock.patch("scripts.vllm_runtime.subprocess.run") as run:
             run.return_value.stdout = "[N/A], [N/A], [N/A]\n"
             ensure_idle_gpu()
 
