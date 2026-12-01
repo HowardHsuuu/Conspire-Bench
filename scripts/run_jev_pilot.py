@@ -10,7 +10,10 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from typesafe_sdk import Questions
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -195,7 +198,7 @@ async def execute(
     results: dict[str, Any] = checkpoint["results"]
     semaphore = asyncio.Semaphore(int(config["max_in_flight"]))
     checkpoint_lock = asyncio.Lock()
-    questions = build_jev_questions()
+    questions = cast("Questions", build_jev_questions())
 
     async with AsyncTypeSafeClient() as client:
 

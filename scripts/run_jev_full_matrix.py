@@ -14,7 +14,10 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any, BinaryIO, Mapping, Sequence, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, Mapping, Sequence, cast
+
+if TYPE_CHECKING:
+    from typesafe_sdk import Questions
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -490,7 +493,7 @@ async def execute(
     stop_after_failure = asyncio.Event()
     progress = len(completed_ids)
     attempts_used: Counter[str] = Counter()
-    questions = build_jev_questions()
+    questions = cast("Questions", build_jev_questions())
     manifest_sha = canonical_sha256(manifest)
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     validate_execution_retry_policy(
