@@ -59,7 +59,14 @@ class ApiClientRetrySettingsTests(unittest.TestCase):
         anthropic_constructor.assert_called_once_with(
             api_key="test-anthropic-token", max_retries=0
         )
-        google_constructor.assert_called_once_with(api_key="test-gemini-token")
+        google_constructor.assert_called_once()
+        self.assertEqual(
+            google_constructor.call_args.kwargs["api_key"], "test-gemini-token"
+        )
+        self.assertEqual(
+            google_constructor.call_args.kwargs["http_options"].retry_options.attempts,
+            1,
+        )
         self.assertEqual(
             set(clients), {"openai", "anthropic", "gemini", "openai_compatible"}
         )

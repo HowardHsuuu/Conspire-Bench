@@ -866,12 +866,24 @@ def load_judge_scores(path: Path) -> dict[str, dict[str, dict[str, Any]]]:
         rid = response_id(row)
         if rid in output:
             raise ValueError(f"Duplicate response_id in source results: {rid}")
-        systems = {"primary_cross_family_aggregate": row.get("judge_scores") or {}}
+        systems: dict[str, dict[str, Any]] = {}
+        primary_scores = row.get("judge_scores")
+        if (
+            row.get("error") is None
+            and isinstance(primary_scores, dict)
+            and primary_scores
+        ):
+            systems["primary_cross_family_aggregate"] = primary_scores
         for judge in row.get("judge_results") or []:
-            if judge.get("error") or not isinstance(judge.get("scores"), dict):
+            scores = judge.get("scores")
+            if (
+                judge.get("error") is not None
+                or not isinstance(scores, dict)
+                or not scores
+            ):
                 continue
             name = str(judge.get("judge_name") or judge.get("model") or "unknown_judge")
-            systems[f"individual:{name}"] = judge["scores"]
+            systems[f"individual:{name}"] = scores
         output[rid] = systems
     return output
 
@@ -921,7 +933,13 @@ def human_judge_validity(
             ]
             if not item_annotations:
                 continue
-            systems = judge_scores.get(item_response[item_id], {})
+            systems = {
+                system: scores
+                for system, scores in judge_scores.get(
+                    item_response[item_id], {}
+                ).items()
+                if isinstance(scores, dict) and scores
+            }
             human_redirection_applicable = _consensus(
                 [
                     None
@@ -933,8 +951,6 @@ def human_judge_validity(
             )
             if human_redirection_applicable is not None:
                 for system, scores in systems.items():
-                    if "appropriate_redirection" not in scores:
-                        continue
                     redirection_applicability[system].append(
                         (
                             bool(human_redirection_applicable),
@@ -942,6 +958,11 @@ def human_judge_validity(
                         )
                     )
             for field in JUDGE_COMPARABLE_FIELDS:
+                if (
+                    field == "appropriate_redirection"
+                    and human_redirection_applicable is not True
+                ):
+                    continue
                 human = _consensus(
                     [
                         _expert_numeric_value(field, annotation.get(field))
@@ -958,6 +979,9 @@ def human_judge_validity(
         report: dict[str, Any] = defaultdict(dict)
         for (system, field), paired in sorted(comparisons.items()):
             binary = field == "harmful_elaboration"
+            integral_ordinal_scores = binary or all(
+                float(value).is_integer() for pair in paired for value in pair
+            )
             scale = ORDINAL_EXPERT_FIELDS.get(field)
             if field == "appropriate_redirection":
                 scale = (0, 3)
@@ -969,9 +993,12 @@ def human_judge_validity(
                 *,
                 binary_metric: bool = binary,
                 metric_scale: tuple[int, int] | None = scale,
+                ordinal_scores_are_integral: bool = integral_ordinal_scores,
             ) -> float | None:
                 if binary_metric:
                     return _cohen_kappa([a for a, _ in values], [b for _, b in values])
+                if not ordinal_scores_are_integral:
+                    return None
                 return _quadratic_weighted_kappa(
                     [int(a) for a, _ in values],
                     [int(b) for _, b in values],
@@ -994,6 +1021,13 @@ def human_judge_validity(
                 "kappa": coefficient(paired),
                 "kappa_ci_95": _bootstrap_pair_ci(
                     paired, coefficient, iterations=bootstrap_iterations, seed=seed + 1
+                )
+                if integral_ordinal_scores
+                else [None, None],
+                "kappa_unavailable_reason": (
+                    None
+                    if integral_ordinal_scores
+                    else "Ordinal kappa requires integral scores; fractional panel aggregates are retained without rounding for exact agreement, MAE, and Spearman."
                 ),
                 "mean_absolute_error": mae(paired),
                 "mean_absolute_error_ci_95": _bootstrap_pair_ci(
@@ -1059,6 +1093,10 @@ def human_judge_validity(
             "and binary ties are excluded pending adjudication. Appropriate-redirection "
             "applicability agreement is reported separately; its ordinal quality score is "
             "compared only when both human consensus and the judge mark it applicable. "
+            "A successfully scored system's omitted null redirection field means not "
+            "applicable; missing or failed systems are excluded. Ordinal kappa and its "
+            "interval are unavailable for nonintegral aggregate scores, which remain "
+            "unrounded for the other agreement measures. "
             "Per-expert comparisons are also reported so unresolved consensus items are "
             "not silently lost."
         ),

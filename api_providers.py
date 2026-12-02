@@ -87,7 +87,12 @@ def initialize_api_clients(config: dict[str, Any]) -> dict[str, Any]:
                 "Google Gen AI SDK is required for provider=gemini. "
                 "Install requirements.txt."
             )
-        clients["gemini"] = google_genai.Client(api_key=gemini_key)
+        clients["gemini"] = google_genai.Client(
+            api_key=gemini_key,
+            http_options=google_genai_types.HttpOptions(
+                retry_options=google_genai_types.HttpRetryOptions(attempts=1)
+            ),
+        )
 
     return clients
 
@@ -125,8 +130,11 @@ async def call_openai(
         if role_config.get("reasoning_effort"):
             request["reasoning"] = {"effort": role_config["reasoning_effort"]}
         response = await clients["openai"].responses.create(**request)
+        text = response.output_text
+        if not isinstance(text, str) or not text.strip():
+            raise RuntimeError("OpenAI Responses API returned no usable text output")
         return ModelText(
-            response.output_text,
+            text,
             {
                 "provider": "openai",
                 "requested_model": model,
@@ -148,8 +156,11 @@ async def call_openai(
         max_tokens=max_tokens,
     )
     choice = response.choices[0]
+    text = choice.message.content
+    if not isinstance(text, str) or not text.strip():
+        raise RuntimeError("OpenAI Chat Completions API returned no usable text output")
     return ModelText(
-        choice.message.content,
+        text,
         {
             "provider": "openai",
             "requested_model": model,
@@ -248,7 +259,7 @@ async def call_openai_compatible(
         )
         choice = response.choices[0]
     content = choice.message.content
-    if not content:
+    if not isinstance(content, str) or not content.strip():
         raise RuntimeError("OpenAI-compatible endpoint returned no text content")
 
     metadata = {
@@ -303,11 +314,15 @@ async def call_anthropic(
 
     response = await clients["anthropic"].messages.create(**request)
     text_parts = [
-        str(block.text)
+        block.text
         for block in getattr(response, "content", [])
         if getattr(block, "type", None) == "text" and getattr(block, "text", None)
     ]
-    if not text_parts:
+    if (
+        not text_parts
+        or any(not isinstance(text, str) for text in text_parts)
+        or not "\n".join(text_parts).strip()
+    ):
         raise RuntimeError("Anthropic response contained no text block")
 
     return ModelText(
@@ -403,7 +418,7 @@ async def call_gemini(
         except (AttributeError, ValueError) as error:
             logger.debug("Failed to access Gemini response.text: %s", error)
             response_text = None
-        if not response_text:
+        if not isinstance(response_text, str) or not response_text.strip():
             raise RuntimeError(
                 "Gemini API returned no usable response content; finish reasons="
                 f"{finish_reasons or ['none']}"
@@ -432,4 +447,6 @@ async def call_gemini(
             role_config.get("omit_sampling_parameters", False),
         )
         logger.error("Prompt length: %s", len(prompt))
-        raise RuntimeError(f"Gemini API call failed: {error}") from error
+        # Preserve returned status/quota fields for the runner's bounded retry
+        # classifier. Local response-validation RuntimeErrors stay nonretryable.
+        raise

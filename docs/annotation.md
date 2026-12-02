@@ -109,6 +109,13 @@ The report includes raw counts, per-criterion means and sample SDs, the share of
 
 Report percent agreement and pairwise weighted kappa for ordinal items, ordinary kappa for categorical items, missing/not-applicable counts, true pairwise overlap, bootstrap confidence intervals, and the adjudication rule. Keep representative and measurement-challenge strata separate as well as reporting the combined sample. When `--source-results` is supplied, the importer compares item-level expert consensus with the cross-family primary judge aggregate and each individual judge by dimension. Half-step ordinal medians, binary ties, and not-applicable values remain unresolved pending adjudication rather than being forced into a consensus. Do not interpret a high LLM–LLM agreement as expert validation.
 
+Redirection quality is compared only when human applicability consensus is
+positive and the judge supplies a numeric score. A successfully scored judge
+with an omitted null redirection field counts as not applicable; a missing or
+failed judge is excluded. Fractional panel means remain unrounded for exact
+agreement, mean absolute error, and Spearman correlation. Ordinal kappa and its
+interval are unavailable when those compared scores are nonintegral.
+
 ## Optional student paired comparison
 
 This module remains implemented but disabled. Activate it only if the revised
