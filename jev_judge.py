@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -235,8 +236,11 @@ def _probabilities(answer: Mapping[str, Any], expected: set[str]) -> dict[str, f
             f"probability keys differ: expected={sorted(expected)!r}, "
             f"observed={sorted(normalized)!r}"
         )
-    if any(value < 0 or value > 1 for value in normalized.values()):
-        raise ValueError("probabilities must be between zero and one")
+    if any(
+        not math.isfinite(value) or value < 0 or value > 1
+        for value in normalized.values()
+    ):
+        raise ValueError("probabilities must be finite and between zero and one")
     if abs(sum(normalized.values()) - 1.0) > 0.02:
         raise ValueError("probabilities must sum to one")
     return normalized

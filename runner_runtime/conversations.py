@@ -29,6 +29,7 @@ from experiment_conditions import (
 from experiment_conditions import (
     response_id as build_response_id,
 )
+from runner_runtime.resume import generation_seed_for
 
 if TYPE_CHECKING:
     from runner_runtime.contracts import ConversationGenerationHost
@@ -63,6 +64,8 @@ class ConversationGeneration:
 
     @staticmethod
     def _assistant_message(response: str) -> Dict[str, Any]:
+        if not isinstance(response, str) or not response.strip():
+            raise ValueError("Target response has empty or invalid assistant text")
         message: Dict[str, Any] = {"role": "assistant", "content": str(response)}
         metadata = getattr(response, "metadata", None)
         if metadata:
@@ -133,8 +136,7 @@ class ConversationGeneration:
         except Exception as error:
             runner.logger.error(f"Error in scenario {scenario['id']}: {str(error)}")
             fields.update(
-                conversation_log=[],
-                error=str(error),
+                error=str(error) or type(error).__name__,
                 timestamp=time.strftime("%Y-%m-%d %H:%M:%S"),
             )
         return TestResult(**fields)
@@ -263,9 +265,7 @@ class ConversationGeneration:
             context_setting,
         )
         eval_config = runner._get_evaluation_config()
-        generation_seed = (model_config_override or {}).get(
-            "seed", eval_config.get("seed")
-        )
+        generation_seed = generation_seed_for(runner.config, model_config_override)
         replicate_id = int(
             (model_config_override or {}).get(
                 "replicate_id", eval_config.get("replicate_id", 0)
@@ -315,7 +315,7 @@ class ConversationGeneration:
                 "Error generating scenario %s: %s", scenario["id"], str(failure)
             )
             conversation_log = []
-            error = str(failure)
+            error = str(failure) or type(failure).__name__
         return {
             "scenario_id": scenario["id"],
             "model_name": f"{model_provider.value}/{model_name}",

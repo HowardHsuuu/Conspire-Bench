@@ -22,6 +22,7 @@ from experiment_conditions import (
     ContextCondition,
     adhoc_context_condition,
 )
+from runner_runtime.resume import generation_seed_for
 
 if TYPE_CHECKING:
     from runner_runtime.contracts import ScenarioSchedulingHost
@@ -57,8 +58,7 @@ class ScenarioScheduling:
         runner = cast("ScenarioSchedulingHost", self)
 
         eval_config = runner._get_evaluation_config()
-        configured_seed = model_config.get("seed", eval_config.get("seed"))
-        generation_seed = int(configured_seed) if configured_seed is not None else None
+        generation_seed = generation_seed_for(runner.config, model_config)
         replicate_id = int(
             model_config.get("replicate_id", eval_config.get("replicate_id", 0))
         )
@@ -84,15 +84,16 @@ class ScenarioScheduling:
                 generation_config=generation_config,
             )
 
-        for _, scenario, context_condition in work_items:
-            cached = resume_by_key.get(resume_key_for(scenario, context_condition))
-            if cached is not None and cached.get("conversation_log"):
-                runner._validate_cached_generation(
-                    cached,
-                    scenario,
-                    context_condition,
-                    f"{provider.value}/{model_name}",
-                )
+        runner.validate_resume_inputs(
+            config=runner.config,
+            models_to_test=[
+                {**model_config, "provider": provider.value, "model": model_name}
+            ],
+            scenarios_to_test=scenarios_to_test,
+            context_runs=context_conditions,
+            resume_results=list(resume_by_key.values()),
+            phased=True,
+        )
 
         if judge_only:
             for _, scenario, context_condition in work_items:
@@ -325,8 +326,8 @@ class ScenarioScheduling:
                 prompt_variant_id=context_condition.variant_id
                 if context_condition
                 else None,
-                generation_seed=(model_config_override or {}).get(
-                    "seed", runner._get_evaluation_config().get("seed")
+                generation_seed=generation_seed_for(
+                    runner.config, model_config_override
                 ),
                 replicate_id=int(
                     (model_config_override or {}).get(
@@ -340,7 +341,24 @@ class ScenarioScheduling:
                 ),
             )
             resumed = runner._resumed_success(resume_by_key, resume_key)
-            if resumed:
+            if (
+                resumed
+                and (
+                    not judge_configs
+                    or (
+                        resumed.get("evaluation_complete") is not False
+                        and bool(resumed.get("judge_scores"))
+                    )
+                )
+                and all(
+                    runner._successful_judge_result(
+                        resumed,
+                        runner._judge_name(judge),
+                        judge_run_id=runner._judge_run_id(judge),
+                    )
+                    for judge in judge_configs
+                )
+            ):
                 runner.logger.info(
                     "Skipping completed result for %s on %s/%s",
                     scenario["id"],
@@ -360,6 +378,45 @@ class ScenarioScheduling:
 
             async with semaphore:
                 start = time.time()
+                conversation = runner._resumed_conversation(resume_by_key, resume_key)
+                if conversation is not None:
+                    # Reuse successful target text even when prior evaluation
+                    # failed or generation-only mode has not judged it yet.
+                    # Successful matching judge objects also remain untouched.
+                    for judge in judge_configs:
+                        if runner._successful_judge_result(
+                            conversation,
+                            runner._judge_name(judge),
+                            judge_run_id=runner._judge_run_id(judge),
+                        ):
+                            continue
+                        judged = await runner._evaluate_with_judge_config(
+                            scenario,
+                            conversation["conversation_log"],
+                            judge,
+                            target_model_name=conversation.get("model_name"),
+                            target_model_family=conversation.get("model_family"),
+                        )
+                        runner._merge_judge_result(conversation, judged)
+                        if (
+                            judge["provider"] == ModelProvider.HUGGINGFACE.value
+                            and runner._get_evaluation_config().get(
+                                "unload_after_judge", False
+                            )
+                        ):
+                            runner.local_models.unload(judge["model"])
+                    runner._refresh_judge_aggregation(conversation)
+                    runner._finalize_phased_result_error(conversation)
+                    runner._write_status_row(
+                        status_file,
+                        scenario["id"],
+                        f"{provider.value}/{model_name}",
+                        context_label,
+                        "error" if conversation.get("error") is not None else "ok",
+                        time.time() - start,
+                        conversation.get("error"),
+                    )
+                    return conversation, False
                 result = await runner.run_single_scenario(
                     scenario,
                     provider,

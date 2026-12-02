@@ -128,6 +128,8 @@ def main() -> int:
             str(args.runner_python),
             "analysis/analyze_judge_orthogonality.py",
             str(final),
+            "--config",
+            str(args.config),
             "--output",
             str(analysis),
         ],

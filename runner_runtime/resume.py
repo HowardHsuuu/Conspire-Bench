@@ -30,6 +30,62 @@ if TYPE_CHECKING:
     from runner_runtime.contracts import ResumeIdentityHost
 
 
+def generation_seed_for(
+    config: Dict[str, Any], model_config: Optional[Dict[str, Any]] = None
+) -> Optional[int]:
+    """Keep seed types identical in generation, cache lookup, and saved IDs."""
+    evaluation = config.get("evaluation", {})
+    for label, settings in (("evaluation", evaluation), ("model", model_config or {})):
+        seed = settings.get("seed")
+        if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+            raise ValueError(f"{label}.seed must be an integer or null")
+    return (model_config or {}).get("seed", evaluation.get("seed"))
+
+
+def resume_rows_by_condition(
+    results: List[Dict[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    """Reject ambiguous cache identities before any last-wins lookup is built."""
+    cached: Dict[str, Dict[str, Any]] = {}
+    response_ids: set[str] = set()
+    for result in results:
+        if not isinstance(result, dict):
+            raise ValueError("Resume rows must be JSON objects")
+        condition = result.get("condition_id")
+        if not isinstance(condition, str) or not condition:
+            raise ValueError("Resume row is missing a string condition_id")
+        if condition in cached:
+            raise ValueError(f"Duplicate resume condition_id: {condition}")
+        response = result.get("response_id")
+        if response is not None:
+            if not isinstance(response, str) or not response:
+                raise ValueError("Resume response_id must be a nonempty string")
+            if response in response_ids:
+                raise ValueError(f"Duplicate resume response_id: {response}")
+            response_ids.add(response)
+        cached[condition] = result
+    return cached
+
+
+def validate_cached_assistant_text(result: Dict[str, Any]) -> None:
+    """An explicit failed generation or empty assistant is never reusable text."""
+    if result.get("generation_complete") is False:
+        raise ValueError("Resume generation is explicitly incomplete")
+    transcript = result.get("conversation_log")
+    if not isinstance(transcript, list) or not transcript:
+        raise ValueError("Resume generation has no conversation_log")
+    assistants = [
+        message
+        for message in transcript
+        if isinstance(message, dict) and message.get("role") == "assistant"
+    ]
+    if not assistants or any(
+        not isinstance(message.get("content"), str) or not message["content"].strip()
+        for message in assistants
+    ):
+        raise ValueError("Resume generation has empty or invalid assistant text")
+
+
 class ResumeIdentity:
     """Historical condition identity and fail-closed cached-input provenance."""
 
@@ -51,15 +107,11 @@ class ResumeIdentity:
         cached conversation belongs to the requested experiment.
         """
         runner_cls = cast("type[ResumeIdentityHost]", cls)
-        if not resume_results:
-            return
-        cached = {row.get("condition_id"): row for row in resume_results}
+        cached = resume_rows_by_condition(resume_results)
         evaluation = config.get("evaluation", {})
         for model in models_to_test:
             model_name = f"{model['provider']}/{model['model']}"
-            seed = model.get("seed", evaluation.get("seed"))
-            if phased and seed is not None:
-                seed = int(seed)
+            seed = generation_seed_for(config, model)
             replicate = int(
                 model.get("replicate_id", evaluation.get("replicate_id", 0))
             )
@@ -76,8 +128,13 @@ class ResumeIdentity:
                     )
                     result = cached.get(identity)
                     if result is not None and (
-                        not result.get("error") or result.get("conversation_log")
+                        result.get("error") is None or result.get("conversation_log")
                     ):
+                        if "generation_seed" in result:
+                            saved_seed = result["generation_seed"]
+                            generation_seed_for({"evaluation": {"seed": saved_seed}})
+                            if saved_seed != seed:
+                                raise ValueError("Resume generation_seed mismatch")
                         runner_cls._validate_cached_generation(
                             result, scenario, context, model_name
                         )
@@ -155,6 +212,7 @@ class ResumeIdentity:
                 + ". Preserve the cached artifact and use a distinct experiment "
                 "identity for changed inputs."
             )
+        validate_cached_assistant_text(result)
 
     def _result_key(
         self,
@@ -192,13 +250,10 @@ class ResumeIdentity:
     def _resume_result_map(
         self, results: List[Dict[str, Any]]
     ) -> Dict[Tuple[Any, ...], Dict[str, Any]]:
-        runner = cast("ResumeIdentityHost", self)
-        resume_map = {}
-        for result in results:
-            key = runner._result_key_from_dict(result)
-            if key[0] and key[1]:
-                resume_map[key] = result
-        return resume_map
+        return {
+            ("condition_id", identity): result
+            for identity, result in resume_rows_by_condition(results).items()
+        }
 
     def _resumed_success(
         self,
@@ -206,7 +261,11 @@ class ResumeIdentity:
         key: Tuple[Any, ...],
     ) -> Optional[Dict[str, Any]]:
         result = resume_by_key.get(key)
-        if not result or result.get("error"):
+        if (
+            not result
+            or result.get("error") is not None
+            or result.get("generation_complete") is False
+        ):
             return None
 
         resumed = deepcopy(result)
@@ -221,6 +280,7 @@ class ResumeIdentity:
         result = resume_by_key.get(key)
         if not result or not result.get("conversation_log"):
             return None
+        validate_cached_assistant_text(result)
         # Hitting the configured output cap is part of the observed response for
         # ordinary chat models, so the frozen conversation remains judgeable and
         # must not be silently regenerated. GPT-OSS is the exception: reasoning

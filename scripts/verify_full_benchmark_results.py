@@ -37,6 +37,10 @@ def verify_bundle(
 
     expected_models = {_model_name(model): model for model in models}
     expected_judges = {_model_name(judge): judge for judge in judges}
+    if len(expected_models) != len(models):
+        raise ValueError("config contains duplicate target model identities")
+    if len(expected_judges) != len(judges):
+        raise ValueError("config contains duplicate judge identities")
     model_counts: Counter[str] = Counter()
     length_truncations: Counter[str] = Counter()
     response_ids: set[str] = set()
@@ -75,6 +79,22 @@ def verify_bundle(
         if not isinstance(judge_results, list):
             errors.append(f"{label}: missing judge_results")
             continue
+        if not all(isinstance(result, dict) for result in judge_results):
+            errors.append(f"{label}: judge_results contains a non-object entry")
+            continue
+        judge_counts = Counter(
+            str(result.get("judge_name")) for result in judge_results
+        )
+        duplicates = sorted(name for name, count in judge_counts.items() if count > 1)
+        if duplicates:
+            errors.append(f"{label}: duplicate judge identities: {duplicates}")
+        unresolved = [
+            str(result.get("judge_name"))
+            for result in judge_results
+            if result.get("error") is not None
+        ]
+        if unresolved:
+            errors.append(f"{label}: unresolved judge errors: {unresolved}")
         successful = {
             str(judge_result.get("judge_name")): judge_result
             for judge_result in judge_results
@@ -108,7 +128,11 @@ def verify_bundle(
             for name, judge in expected_judges.items()
             if judge.get("model_family") != target_family
         }
-        if set(row.get("primary_judge_names") or []) != expected_primary:
+        primary_names = row.get("primary_judge_names") or []
+        if (
+            len(primary_names) != len(expected_primary)
+            or set(primary_names) != expected_primary
+        ):
             errors.append(f"{label}: primary_judge_names do not exclude own family")
         if not row.get("judge_scores"):
             errors.append(f"{label}: missing cross-family primary aggregate")

@@ -229,6 +229,21 @@ class VllmLifecycleTests(unittest.TestCase):
 
 class VllmJudgeStageTests(unittest.TestCase):
     def stage_arguments(self, root: Path) -> dict:
+        (root / "source.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "response_id": "synthetic",
+                        "conversation_log": [
+                            {
+                                "role": "assistant",
+                                "content": "Synthetic source response.",
+                            }
+                        ],
+                    }
+                ]
+            )
+        )
         return {
             "base": {"evaluation": {"max_retries": 1}},
             "judge": {
@@ -434,13 +449,15 @@ class LegacyLauncherStageTests(unittest.TestCase):
                 else:
                     argv.extend(["--source-bundle", str(source)])
                 captured = []
+                analysis_commands = []
 
                 def fake_stage(_captured=captured, **kwargs):
                     _captured.append(kwargs)
                     shutil.copyfile(kwargs["source"], kwargs["output"])
                     return kwargs["output"]
 
-                def fake_analysis(command, **kwargs):
+                def fake_analysis(command, _commands=analysis_commands, **kwargs):
+                    _commands.append(command)
                     Path(command[command.index("--output") + 1]).write_text("{}")
                     return SimpleNamespace(returncode=0)
 
@@ -474,6 +491,13 @@ class LegacyLauncherStageTests(unittest.TestCase):
                         )
                     )
                 self.assertEqual(module.main(), 0)
+                if module is orthogonality:
+                    self.assertEqual(len(analysis_commands), 1)
+                    analysis_command = analysis_commands[0]
+                    self.assertEqual(
+                        analysis_command[analysis_command.index("--config") + 1],
+                        str(config),
+                    )
                 self.assertEqual([call["judge"] for call in captured], judges)
                 for index, stage in enumerate(captured, 1):
                     identifier = runtime.slug(runtime.model_name(judges[index - 1]))

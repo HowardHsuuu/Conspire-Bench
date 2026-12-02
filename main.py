@@ -27,6 +27,7 @@ from experiment_conditions import (
     select_context_conditions,
 )
 from result_reporting import print_results_summary, write_analysis
+from runner_runtime.resume import generation_seed_for, resume_rows_by_condition
 from scenario_selection import select_scenarios
 
 DEFAULT_DATASET_PATH = "Conspire-Bench-v3.json"
@@ -231,6 +232,8 @@ def _required_api_providers(
 def _validate_model_section(config: dict, section: str) -> Optional[str]:
     if section not in config:
         return f"Config must contain '{section}' section"
+    if not isinstance(config[section], dict):
+        return f"Config section '{section}' must be a JSON object"
     if "provider" not in config[section] or "model" not in config[section]:
         return f"Config section '{section}' must contain 'provider' and 'model'"
     try:
@@ -299,6 +302,10 @@ def _validate_target_model_sections(config: dict) -> Optional[str]:
         error = _validate_model_section(temp, "model")
         if error:
             return f"Invalid models[{index}]: {error}"
+        try:
+            generation_seed_for(config, model)
+        except ValueError as seed_error:
+            return f"Invalid models[{index}]: {seed_error}"
     endpoint_error = _validate_openai_compatible_endpoint(config, config["models"])
     if endpoint_error:
         return endpoint_error
@@ -347,11 +354,11 @@ def _load_resume_results(path: Optional[str]) -> list[dict]:
     with open(path, "r") as f:
         payload = json.load(f)
 
-    if isinstance(payload, list):
-        return payload
-    if isinstance(payload, dict):
-        return payload.get("detailed_results", [])
-    raise ValueError(f"Unsupported resume result file format: {path}")
+    rows = payload.get("detailed_results") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list):
+        raise ValueError(f"Unsupported resume result file format: {path}")
+    resume_rows_by_condition(rows)
+    return rows
 
 
 def _resolve_context_runs(args) -> list[ContextCondition]:

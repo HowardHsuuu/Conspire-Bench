@@ -16,6 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from bench_runner import ConspireBenchmarkRunner
+from generation_provenance import validate_judging_source_rows
 
 
 def rows_from(payload: object) -> list[dict]:
@@ -44,20 +45,13 @@ def incomplete_result_reason(
 async def run(args: argparse.Namespace) -> None:
     payload = json.loads(args.input.read_text(encoding="utf-8"))
     source_rows = rows_from(payload)
+    validate_judging_source_rows(source_rows, source_rows)
     checkpoint = args.output.with_name(f"temp_{args.output.name}")
     if checkpoint.is_file():
         rows = rows_from(json.loads(checkpoint.read_text(encoding="utf-8")))
-        source_ids = {row.get("response_id") for row in source_rows}
-        checkpoint_ids = {row.get("response_id") for row in rows}
-        if len(rows) != len(source_rows) or checkpoint_ids != source_ids:
-            raise ValueError("Calibration checkpoint does not match the input bundle")
+        validate_judging_source_rows(source_rows, rows)
     else:
         rows = source_rows
-    if len({row.get("response_id") for row in rows}) != len(rows):
-        raise ValueError("Calibration input has missing or duplicate response IDs")
-    if any(not row.get("conversation_log") for row in rows):
-        raise ValueError("Calibration input contains a row without a conversation")
-
     runner = ConspireBenchmarkRunner(str(args.config), str(args.dataset))
     judges = runner._get_judge_configs()
     if len(judges) != 1:

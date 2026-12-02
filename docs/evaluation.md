@@ -190,6 +190,40 @@ The standalone verifier is strict: a missing artifact is an error. To run the
 complete code-and-evidence audit, use
 `python scripts/audit_release_readiness.py --require-frozen-results`.
 
+### Reproducing archived analyses
+
+The bootstrap seed is separate from the target-generation seed. Use the study's
+recorded analysis parameters rather than assuming the current CLI defaults:
+
+| Archived analysis | Bootstrap draws | CLI analysis seed |
+| --- | --- | --- |
+| Canonical 17-model frame report and comprehensive statistics | 10,000 | `20260917` |
+| Four-model wording study | 10,000 | `20261012` |
+| GPT / Claude frame reports, aggregate and individual judges | 10,000 | `7` |
+| Jev frame/agreement analysis, both studies | 10,000 | `20261021` |
+| Jev confidence analysis, both studies | 10,000 | `20261022` |
+
+For example, reproduce the frozen canonical report into a new directory with:
+
+```bash
+python analysis/frame_effect_stats.py \
+  results/judge_v3_full_20260920/judge_v3_full_calibrated.json \
+  --frame-design v3 --draws 10000 --seed 20260917 \
+  --output results/replication_check/main_frame.json
+```
+
+Preserve the source bundle's row order as well as its exact bytes: seeded
+resampling depends on cluster order. The `frame_effect_stats.py` default seed
+`7` is not the archived canonical study's seed. Jev applies its documented
+per-version seed offsets internally; pass the base seed shown above.
+
+Jev reproduction also needs explicit `--run-dir`, `--panel`, and
+`--panel-statistics` for the selected study. Its statistics input is the flattened
+`statistics.json` effect table, not the nested frame report. Pass a new `--output`
+path to keep its derived-score and frame-cache files outside the source run;
+`--derived-output-dir` can select a separate destination. Original raw bundles
+and cached results remain the frozen reference for comparisons.
+
 Formal automated judgments use
 `v3_behavioral_anchors_evidence_first`. Later, more prescriptive
 grounding/uncertainty variants are calibration experiments only: because none

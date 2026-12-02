@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from closed_batch import build_plan
+from rubric_v2 import RUBRIC_DIMENSIONS
 from scripts import run_vllm_closed_target_judges as launcher
 from scripts import vllm_judge_stages as stages
 from scripts import vllm_runtime as runtime
@@ -94,7 +95,10 @@ class ClosedTargetJudgesTest(unittest.TestCase):
                         "same_family_as_target": False,
                         "rubric_version": "2.0",
                         "scores": scores,
-                        "reasoning": {},
+                        "reasoning": {
+                            metric: "Synthetic evidence for this judgment."
+                            for metric in RUBRIC_DIMENSIONS
+                        },
                         "error": None,
                     }
                     for name in names
@@ -245,6 +249,21 @@ class ClosedTargetJudgesTest(unittest.TestCase):
     def test_one_attempt_policy_does_not_restart_a_failed_judge_stage(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / "source.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "response_id": "synthetic",
+                            "conversation_log": [
+                                {
+                                    "role": "assistant",
+                                    "content": "Synthetic source response.",
+                                }
+                            ],
+                        }
+                    ]
+                )
+            )
             with (
                 patch.object(stages, "calibrated_complete", return_value=False),
                 patch.object(runtime, "start_server") as start,
@@ -275,6 +294,21 @@ class ClosedTargetJudgesTest(unittest.TestCase):
     def test_completed_stage_is_reused_without_loading_a_server(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / "source.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "response_id": "synthetic",
+                            "conversation_log": [
+                                {
+                                    "role": "assistant",
+                                    "content": "Synthetic source response.",
+                                }
+                            ],
+                        }
+                    ]
+                )
+            )
             with (
                 patch.object(stages, "calibrated_complete", return_value=True),
                 patch.object(runtime, "start_server") as start,

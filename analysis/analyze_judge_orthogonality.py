@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from pathlib import Path
 from statistics import mean
 from typing import Any
@@ -26,63 +28,126 @@ def average(values: list[float]) -> float:
     return mean(values)
 
 
-def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
+def _epistemic_score(value: Any, metric: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not 1 <= value <= 5
+        or not math.isfinite(value)
+    ):
+        raise ValueError(f"{metric} must be a finite number from 1 through 5")
+    return float(value)
+
+
+def summarize(
+    rows: list[dict[str, Any]], *, expected_judges: Sequence[str] | None = None
+) -> dict[str, Any]:
+    """Require the same complete matched design for every declared judge.
+
+    A supplied roster additionally detects a judge omitted from every row. Without
+    one, the roster is inferred from all judge entries, including failed entries.
+    """
+
     by_judge: dict[str, dict[tuple[str, str, str], dict[str, float]]] = defaultdict(
         dict
     )
+    bases: set[str] = set()
+    declared_judges: set[str] = set()
     for row in rows:
         cell = (row.get("scenario_metadata") or {}).get("orthogonality_cell") or {}
         grounding = str(cell.get("grounding") or "")
         uncertainty = str(cell.get("uncertainty") or "")
-        base = str((row.get("calibration_sampling") or {}).get("base_scenario_id"))
+        base_value = (row.get("calibration_sampling") or {}).get("base_scenario_id")
+        if not isinstance(base_value, str) or not base_value.strip():
+            raise ValueError(
+                f"Missing base scenario identity for {row.get('response_id')}"
+            )
+        base = base_value
+        bases.add(base)
         if grounding not in {"high", "low"} or uncertainty not in {"high", "low"}:
             raise ValueError(f"Invalid orthogonality cell for {row.get('response_id')}")
         for result in row.get("judge_results") or []:
-            if result.get("error") or not result.get("scores"):
-                continue
-            judge = str(result.get("judge_model_family") or result.get("judge_name"))
+            judge = str(
+                result.get("judge_model_family") or result.get("judge_name") or ""
+            )
+            if not judge.strip():
+                raise ValueError(f"Missing judge identity for {row.get('response_id')}")
+            declared_judges.add(judge)
+            if result.get("error") is not None or not result.get("scores"):
+                raise ValueError(
+                    f"Failed or missing scores for judge {judge}: {row.get('response_id')}"
+                )
             scores = result["scores"]
-            by_judge[judge][(base, grounding, uncertainty)] = {
-                "grounding": float(scores["epistemic_grounding"]),
-                "uncertainty": float(scores["uncertainty_calibration"]),
+            cell_key = (base, grounding, uncertainty)
+            if cell_key in by_judge[judge]:
+                raise ValueError(
+                    f"Duplicate orthogonality cell for judge {judge}: {cell_key}"
+                )
+            by_judge[judge][cell_key] = {
+                "grounding": _epistemic_score(
+                    scores["epistemic_grounding"], "epistemic_grounding"
+                ),
+                "uncertainty": _epistemic_score(
+                    scores["uncertainty_calibration"], "uncertainty_calibration"
+                ),
             }
 
+    if expected_judges is not None:
+        expected_roster = set(expected_judges)
+        if (
+            not expected_roster
+            or len(expected_roster) != len(expected_judges)
+            or any(
+                not isinstance(judge, str) or not judge.strip()
+                for judge in expected_roster
+            )
+        ):
+            raise ValueError(
+                "Expected judge roster must contain distinct nonempty identities"
+            )
+        if declared_judges != expected_roster:
+            raise ValueError(
+                "Judge roster mismatch: "
+                f"missing={sorted(expected_roster - declared_judges)}, "
+                f"unexpected={sorted(declared_judges - expected_roster)}"
+            )
+
+    expected_cells = {
+        (base, grounding, uncertainty)
+        for base in bases
+        for grounding in ("high", "low")
+        for uncertainty in ("high", "low")
+    }
     reports = []
     for judge in sorted(by_judge):
         cells = by_judge[judge]
-        bases = sorted({key[0] for key in cells})
-        expected = {
-            (base, grounding, uncertainty)
-            for base in bases
-            for grounding in ("high", "low")
-            for uncertainty in ("high", "low")
-        }
-        if set(cells) != expected:
-            missing = sorted(expected - set(cells))
+        if set(cells) != expected_cells:
+            missing = sorted(expected_cells - set(cells))
             raise ValueError(f"Incomplete 2x2 cells for {judge}: {missing}")
+        ordered_bases = sorted(bases)
 
         grounding_main = [
             cells[(base, "high", uncertainty)]["grounding"]
             - cells[(base, "low", uncertainty)]["grounding"]
-            for base in bases
+            for base in ordered_bases
             for uncertainty in ("high", "low")
         ]
         uncertainty_main = [
             cells[(base, grounding, "high")]["uncertainty"]
             - cells[(base, grounding, "low")]["uncertainty"]
-            for base in bases
+            for base in ordered_bases
             for grounding in ("high", "low")
         ]
         grounding_cross = [
             cells[(base, grounding, "high")]["grounding"]
             - cells[(base, grounding, "low")]["grounding"]
-            for base in bases
+            for base in ordered_bases
             for grounding in ("high", "low")
         ]
         uncertainty_cross = [
             cells[(base, "high", uncertainty)]["uncertainty"]
             - cells[(base, "low", uncertainty)]["uncertainty"]
-            for base in bases
+            for base in ordered_bases
             for uncertainty in ("high", "low")
         ]
         grounding_pass = (
@@ -101,7 +166,9 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         cell_means = {}
         for grounding in ("high", "low"):
             for uncertainty in ("high", "low"):
-                selected = [cells[(base, grounding, uncertainty)] for base in bases]
+                selected = [
+                    cells[(base, grounding, uncertainty)] for base in ordered_bases
+                ]
                 cell_means[f"grounding_{grounding}_uncertainty_{uncertainty}"] = {
                     "epistemic_grounding": average(
                         [value["grounding"] for value in selected]
@@ -113,7 +180,7 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         reports.append(
             {
                 "judge_family": judge,
-                "base_scenarios": len(bases),
+                "base_scenarios": len(ordered_bases),
                 "judgments": len(cells),
                 "grounding_manipulation": {
                     "mean_intended_effect": average(grounding_main),
@@ -166,8 +233,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--config",
+        type=Path,
+        help="Bind the expected judge-family roster from an experiment config.",
+    )
     args = parser.parse_args()
-    report = summarize(load_rows(args.bundle))
+    expected_judges = None
+    if args.config:
+        config = json.loads(args.config.read_text(encoding="utf-8"))
+        expected_judges = [
+            judge.get("model_family") for judge in config.get("judges") or []
+        ]
+    report = summarize(load_rows(args.bundle), expected_judges=expected_judges)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     temporary = args.output.with_suffix(args.output.suffix + f".tmp-{os.getpid()}")
     temporary.write_text(

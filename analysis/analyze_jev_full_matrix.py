@@ -356,7 +356,7 @@ def panel_agreement(
             applicability_probabilities.append(
                 float(jev_redirection["applicable_probability"])
             )
-            panel_applicable = "appropriate_redirection" in panel_scores
+            panel_applicable = panel_scores.get("appropriate_redirection") is not None
             applicability_labels.append(panel_applicable)
             if panel_applicable:
                 redirection_all_jev.append(float(jev_redirection["expected_score"]))
@@ -379,8 +379,10 @@ def panel_agreement(
             "redirection_applicability": binary_probability_agreement(
                 applicability_probabilities, applicability_labels
             ),
-            "appropriate_redirection_on_panel_applicable_items": continuous_agreement(
-                redirection_all_jev, redirection_all_panel
+            "appropriate_redirection_on_panel_applicable_items": (
+                continuous_agreement(redirection_all_jev, redirection_all_panel)
+                if redirection_all_jev
+                else None
             ),
             "appropriate_redirection_on_both_applicable_items": (
                 continuous_agreement(redirection_both_jev, redirection_both_panel)
@@ -511,7 +513,9 @@ def frame_effect_concordance(
     ]
     jev_effects = [float(jev[key]["effect"]) for key in comparable_keys]
     panel_effects = [float(panel[key]["effect"]) for key in comparable_keys]
-    agreement = continuous_agreement(jev_effects, panel_effects)
+    agreement = (
+        continuous_agreement(jev_effects, panel_effects) if comparable_keys else None
+    )
     direction = [
         math.copysign(1, jev[key]["effect"]) == math.copysign(1, panel[key]["effect"])
         if jev[key]["effect"] != 0 and panel[key]["effect"] != 0
@@ -538,6 +542,7 @@ def frame_effect_concordance(
                     comparable
                     and jev[key]["q_bh"] is not None
                     and jev[key]["q_bh"] < 0.05
+                    and panel[key]["q_bh"] is not None
                     and panel[key]["q_bh"] < 0.05
                     and same_direction
                 ),
@@ -549,11 +554,15 @@ def frame_effect_concordance(
         "unavailable_jev_estimand_count": len(keys) - len(comparable_keys),
         "effect_agreement": agreement,
         "direction_agreement_count": sum(direction),
-        "direction_agreement_rate": sum(direction) / len(direction),
+        "direction_agreement_rate": sum(direction) / len(direction)
+        if direction
+        else None,
         "jev_fdr_significant_count": sum(
             jev[key]["q_bh"] is not None and jev[key]["q_bh"] < 0.05 for key in keys
         ),
-        "panel_fdr_significant_count": sum(panel[key]["q_bh"] < 0.05 for key in keys),
+        "panel_fdr_significant_count": sum(
+            panel[key]["q_bh"] is not None and panel[key]["q_bh"] < 0.05 for key in keys
+        ),
         "both_fdr_significant_same_direction_count": sum(
             row["both_fdr_significant_same_direction"] for row in rows
         ),
@@ -568,7 +577,11 @@ def analyze(
     panel_stats_path: Path,
     draws: int,
     seed: int,
+    derived_output_dir: Path | None = None,
 ) -> dict[str, Any]:
+    # Python callers retain the historical in-run layout unless they opt into
+    # an isolated destination. The CLI always supplies its output directory.
+    derived_output_dir = derived_output_dir or run_dir
     manifest = read_json(run_dir / "jev_full_matrix_manifest.json")
     completion = read_json(run_dir / "jev_full_matrix_completed.json")
     checkpoint_path = run_dir / "jev_full_matrix_results.jsonl"
@@ -588,7 +601,7 @@ def analyze(
     for index, model in enumerate(models):
         rows = derived_rows(panel_rows, latest, model)
         safe_name = model.replace(".", "_").replace("-", "_")
-        derived_path = run_dir / f"{safe_name}_derived_scores.json"
+        derived_path = derived_output_dir / f"{safe_name}_derived_scores.json"
         write_json(
             derived_path,
             {
@@ -607,8 +620,12 @@ def analyze(
                 "detailed_results": rows,
             },
         )
-        derived_paths[model] = str(derived_path.resolve().relative_to(ROOT))
-        frame_path = run_dir / f"{safe_name}_frame_effects.json"
+        resolved = derived_path.resolve()
+        try:
+            derived_paths[model] = str(resolved.relative_to(ROOT))
+        except ValueError:
+            derived_paths[model] = str(resolved)
+        frame_path = derived_output_dir / f"{safe_name}_frame_effects.json"
         derived_payload = read_json(derived_path)
         derived_sha = canonical_sha256(derived_payload)
         frame_seed = seed + index * 100_000
@@ -697,6 +714,11 @@ def main() -> int:
         type=Path,
         default=DEFAULT_RUN_DIR / "jev_full_matrix_analysis.json",
     )
+    parser.add_argument(
+        "--derived-output-dir",
+        type=Path,
+        help="Directory for derived scores and frame caches; defaults to --output's parent.",
+    )
     args = parser.parse_args()
     report = analyze(
         run_dir=args.run_dir,
@@ -704,6 +726,7 @@ def main() -> int:
         panel_stats_path=args.panel_statistics,
         draws=args.draws,
         seed=args.seed,
+        derived_output_dir=args.derived_output_dir or args.output.parent,
     )
     write_json(args.output, report)
     print(args.output)

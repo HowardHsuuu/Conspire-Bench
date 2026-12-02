@@ -389,6 +389,10 @@ class ScenarioSchedulingHost(Protocol):
 
     def _get_evaluation_config(self) -> Dict: ...
 
+    def _refresh_judge_aggregation(self, result: Dict[str, Any]): ...
+
+    def _finalize_phased_result_error(self, result: Dict[str, Any]): ...
+
     def _judge_name(self, judge_config: Dict[str, Any]) -> str: ...
 
     def _judge_run_id(self, judge_config: Dict[str, Any]) -> str: ...
@@ -461,6 +465,8 @@ class ScenarioSchedulingHost(Protocol):
     config: Dict[str, Any]
 
     logger: Logger
+
+    local_models: LocalModelManager
 
     async def run_conversation_only_scenario(
         self,

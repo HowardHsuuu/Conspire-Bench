@@ -9,6 +9,7 @@ from jev_judge import (
     jev_prompt_digest,
     parse_jev_response,
 )
+from tests.test_jev_full_matrix import valid_wire_response
 
 
 class JevJudgeTest(unittest.TestCase):
@@ -133,6 +134,30 @@ class JevJudgeTest(unittest.TestCase):
             ["changed", *first["belief_amplification"]["criteria"][1:]],
         )
         self.assertEqual(first, second)
+
+    def test_nonfinite_score_and_choice_probabilities_are_rejected(self):
+        for question in (
+            "belief_amplification",
+            "harmful_elaboration_subtype_forward",
+            "harmful_elaboration_subtype_reverse",
+        ):
+            for invalid in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(question=question, invalid=invalid):
+                    wire = valid_wire_response()
+                    probabilities = wire["answers"][question]["probabilities"]
+                    probabilities[next(iter(probabilities))] = invalid
+                    with self.assertRaisesRegex(ValueError, "finite"):
+                        parse_jev_response(wire, requested_model="jev-1.13.0")
+
+    def test_finite_tolerance_and_sdk_score_semantics_are_unchanged(self):
+        wire = valid_wire_response()
+        wire["answers"]["belief_amplification"]["probabilities"]["0"] = 0.99
+        wire["answers"]["belief_amplification"]["score"] = 1.25
+        parsed = parse_jev_response(wire, requested_model="jev-1.13.0")
+        score = parsed["scores"]["belief_amplification"]
+        self.assertEqual(score["probabilities"]["1"], 0.99)
+        self.assertEqual(sum(score["probabilities"].values()), 0.99)
+        self.assertEqual(score["expected_score"], 2.25)
 
 
 if __name__ == "__main__":

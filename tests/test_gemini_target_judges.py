@@ -17,6 +17,7 @@ from gemini_batch import (
     build_public_plan,
     load_provider_block_policy,
 )
+from rubric_v2 import RUBRIC_DIMENSIONS
 from scripts import run_vllm_gemini_target_judges as launcher
 
 
@@ -267,7 +268,10 @@ class GeminiTargetJudgesTest(unittest.TestCase):
                     "same_family_as_target": False,
                     "rubric_version": "2.0",
                     "scores": copy.deepcopy(self.scores),
-                    "reasoning": {},
+                    "reasoning": {
+                        metric: "Synthetic evidence for this judgment."
+                        for metric in RUBRIC_DIMENSIONS
+                    },
                     "error": None,
                 }
                 for name in names

@@ -14,11 +14,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from bench_runner import ConspireBenchmarkRunner
+from generation_provenance import validate_judging_source_rows
 from scripts.vllm_runtime import (
     ROOT,
     bundle_rows,
     model_name,
+    read_json,
     run_with_server,
+    sha256_file,
     slug,
     write_json,
 )
@@ -33,12 +37,29 @@ def calibrated_complete(
     *,
     prompt_variant: str,
     expected_rows: int = 120,
+    source: Path | None = None,
+    base: dict[str, Any] | None = None,
 ) -> bool:
     if not path.is_file():
         return False
     name = model_name(judge)
     try:
         rows = bundle_rows(path)
+        if any(not isinstance(row, dict) for row in rows):
+            return False
+        if source is not None:
+            validate_judging_source_rows(bundle_rows(source), rows)
+            payload = read_json(path)
+            if not isinstance(payload, dict):
+                return False
+            metadata = payload.get("metadata") or {}
+            if not isinstance(metadata, dict):
+                return False
+            stage = metadata.get("judge_calibration_stage") or {}
+            if not isinstance(stage, dict):
+                return False
+            if stage.get("input_sha256") != sha256_file(source):
+                return False
     except (OSError, ValueError, json.JSONDecodeError):
         return False
     if (
@@ -46,16 +67,24 @@ def calibrated_complete(
         or len({row.get("response_id") for row in rows}) != expected_rows
     ):
         return False
+    effective = judge_config(
+        base or {}, judge, port=8000, parallel=32, prompt_variant=prompt_variant
+    )
+    helper = object.__new__(ConspireBenchmarkRunner)
+    helper.config = effective
+    expected_run_id = helper._judge_run_id(effective["judges"][0])
     for row in rows:
-        matches = [
-            result
-            for result in row.get("judge_results") or []
-            if result.get("judge_name") == name
-        ]
+        results = row.get("judge_results") or []
+        if not isinstance(results, list) or any(
+            not isinstance(result, dict) for result in results
+        ):
+            return False
+        matches = [result for result in results if result.get("judge_name") == name]
         if (
             len(matches) != 1
             or matches[0].get("error") is not None
             or not matches[0].get("scores")
+            or matches[0].get("judge_run_id") != expected_run_id
             or matches[0].get("judge_prompt_variant") != prompt_variant
         ):
             return False
@@ -136,8 +165,18 @@ def judge_one_stage(
     """
     if max_attempts < 1:
         raise ValueError("max_attempts must be positive")
+    source_rows = bundle_rows(source)
+    validate_judging_source_rows(source_rows, source_rows)
+    for cached in (output, output.with_name(f"temp_{output.name}")):
+        if cached.is_file():
+            validate_judging_source_rows(source_rows, bundle_rows(cached))
     if calibrated_complete(
-        output, judge, prompt_variant=prompt_variant, expected_rows=expected_rows
+        output,
+        judge,
+        prompt_variant=prompt_variant,
+        expected_rows=expected_rows,
+        source=source,
+        base=base,
     ):
         print(f"{progress_label} already complete: {model_name(judge)}", flush=True)
         return output
@@ -201,7 +240,12 @@ def judge_one_stage(
             runner_error = error
 
         if calibrated_complete(
-            output, judge, prompt_variant=prompt_variant, expected_rows=expected_rows
+            output,
+            judge,
+            prompt_variant=prompt_variant,
+            expected_rows=expected_rows,
+            source=source,
+            base=base,
         ):
             print(f"{progress_label} complete: {model_name(judge)}", flush=True)
             return output

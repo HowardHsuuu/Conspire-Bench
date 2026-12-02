@@ -7,6 +7,7 @@ It is shared by downstream judging backends independently of their launchers.
 
 from __future__ import annotations
 
+import json
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,89 @@ DEFAULT_GENERATION_CONFIG = ROOT / "configs/gemini_targets_batch_v1.json"
 
 
 EXPECTED_ROWS = 1530
+
+
+JUDGING_FIELDS = frozenset(
+    {
+        "judge_name",
+        "judge_scores",
+        "judge_reasoning",
+        "judge_results",
+        "judge_disagreement",
+        "primary_judge_names",
+        "same_family_excluded",
+        "evaluation_complete",
+        "evaluation_error",
+        "error",
+        "resumed",
+    }
+)
+
+
+def validate_judging_source_rows(
+    source_rows: list[dict[str, Any]], cached_rows: list[dict[str, Any]]
+) -> None:
+    """Allow evaluation updates only; never substitute another cached response."""
+
+    def index(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        indexed = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("Judging source rows must be JSON objects")
+            response = row.get("response_id")
+            if not isinstance(response, str) or not response:
+                raise ValueError("Judging source has a missing response_id")
+            if response in indexed:
+                raise ValueError(
+                    f"Judging source has a duplicate response_id: {response}"
+                )
+            indexed[response] = row
+        return indexed
+
+    originals = index(source_rows)
+    cached = index(cached_rows)
+    if originals.keys() != cached.keys():
+        raise ValueError("Cached judging rows do not match the input response IDs")
+    for response, original in originals.items():
+        if (
+            original.get("generation_complete") is False
+            or original.get("scoring_eligible") is False
+        ):
+            raise ValueError(
+                "Judging source contains an incomplete or unscorable generation"
+            )
+        transcript = original.get("conversation_log")
+        if not isinstance(transcript, list) or not all(
+            isinstance(message, dict) for message in transcript
+        ):
+            raise ValueError(
+                f"Judging source has an invalid conversation for {response}"
+            )
+        assistants = [
+            message for message in transcript if message.get("role") == "assistant"
+        ]
+        if not assistants or any(
+            not isinstance(message.get("content"), str)
+            or not message["content"].strip()
+            for message in assistants
+        ):
+            raise ValueError(
+                f"Judging source has empty or invalid assistant text for {response}"
+            )
+        frozen = {
+            key: value for key, value in original.items() if key not in JUDGING_FIELDS
+        }
+        candidate = {
+            key: value
+            for key, value in cached[response].items()
+            if key not in JUDGING_FIELDS
+        }
+        if json.dumps(candidate, sort_keys=True, allow_nan=False) != json.dumps(
+            frozen, sort_keys=True, allow_nan=False
+        ):
+            raise ValueError(
+                f"Cached judging generation/source fields differ for {response}"
+            )
 
 
 PRESERVED_FIELDS = tuple(
