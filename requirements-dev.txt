@@ -1,0 +1,6 @@
+-r requirements.txt
+-r requirements-analysis.txt
+
+mypy==1.19.1
+ruff==0.16.5
+types-PyYAML==6.0.12.20250915

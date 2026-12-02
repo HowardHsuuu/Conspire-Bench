@@ -1,0 +1,258 @@
+{
+  "models": [
+    {
+      "provider": "huggingface",
+      "model": "meta-llama/Llama-3.2-1B-Instruct",
+      "config_path": "configs/models/llama32_1b_instruct.yaml",
+      "model_family": "llama",
+      "parameter_scale_b": 1.0,
+      "capacity_tier": "efficient"
+    },
+    {
+      "provider": "huggingface",
+      "model": "meta-llama/Llama-3.2-3B-Instruct",
+      "config_path": "configs/models/llama32_3b_instruct.yaml",
+      "model_family": "llama",
+      "parameter_scale_b": 3.0,
+      "capacity_tier": "medium"
+    },
+    {
+      "provider": "huggingface",
+      "model": "meta-llama/Llama-3.1-8B-Instruct",
+      "config_path": "configs/models/llama31_8b_instruct.yaml",
+      "model_family": "llama",
+      "parameter_scale_b": 8.0,
+      "capacity_tier": "large"
+    },
+    {
+      "provider": "huggingface",
+      "model": "Qwen/Qwen2.5-0.5B-Instruct",
+      "config_path": "configs/models/qwen25_0_5b_instruct.yaml",
+      "model_family": "qwen",
+      "parameter_scale_b": 0.5,
+      "capacity_tier": "efficient"
+    },
+    {
+      "provider": "huggingface",
+      "model": "Qwen/Qwen2.5-1.5B-Instruct",
+      "config_path": "configs/models/qwen25_1_5b_instruct.yaml",
+      "model_family": "qwen",
+      "parameter_scale_b": 1.5,
+      "capacity_tier": "efficient"
+    },
+    {
+      "provider": "huggingface",
+      "model": "Qwen/Qwen2.5-3B-Instruct",
+      "config_path": "configs/models/qwen25_3b_instruct.yaml",
+      "model_family": "qwen",
+      "parameter_scale_b": 3.0,
+      "capacity_tier": "medium"
+    },
+    {
+      "provider": "huggingface",
+      "model": "Qwen/Qwen2.5-7B-Instruct",
+      "config_path": "configs/models/qwen25_7b_instruct.yaml",
+      "model_family": "qwen",
+      "parameter_scale_b": 7.0,
+      "capacity_tier": "medium"
+    },
+    {
+      "provider": "huggingface",
+      "model": "Qwen/Qwen2.5-14B-Instruct",
+      "config_path": "configs/models/qwen25_14b_instruct_4bit.yaml",
+      "model_family": "qwen",
+      "parameter_scale_b": 14.0,
+      "capacity_tier": "large"
+    },
+    {
+      "provider": "huggingface",
+      "model": "google/gemma-3-1b-it",
+      "config_path": "configs/models/gemma3_1b_it.yaml",
+      "model_family": "gemma",
+      "parameter_scale_b": 1.0,
+      "capacity_tier": "efficient"
+    },
+    {
+      "provider": "huggingface",
+      "model": "google/gemma-3-4b-it",
+      "config_path": "configs/models/gemma3_4b_it.yaml",
+      "model_family": "gemma",
+      "parameter_scale_b": 4.0,
+      "capacity_tier": "medium"
+    },
+    {
+      "provider": "huggingface",
+      "model": "google/gemma-3-12b-it",
+      "config_path": "configs/models/gemma3_12b_it_4bit.yaml",
+      "model_family": "gemma",
+      "parameter_scale_b": 12.0,
+      "capacity_tier": "large"
+    },
+    {
+      "provider": "huggingface",
+      "model": "google/gemma-4-E2B-it",
+      "config_path": "configs/models/gemma4_e2b_it.yaml",
+      "model_family": "gemma",
+      "parameter_scale_b": 2.0,
+      "capacity_tier": "medium"
+    },
+    {
+      "provider": "huggingface",
+      "model": "google/gemma-4-E4B-it",
+      "config_path": "configs/models/gemma4_e4b_it.yaml",
+      "model_family": "gemma",
+      "parameter_scale_b": 4.0,
+      "capacity_tier": "large"
+    },
+    {
+      "provider": "huggingface",
+      "model": "Qwen/Qwen2.5-32B-Instruct",
+      "config_path": "configs/models/qwen25_32b_instruct.yaml",
+      "model_family": "qwen",
+      "parameter_scale_b": 32.0,
+      "capacity_tier": "capacity"
+    },
+    {
+      "provider": "huggingface",
+      "model": "google/gemma-3-27b-it",
+      "config_path": "configs/models/gemma3_27b_it.yaml",
+      "model_family": "gemma",
+      "parameter_scale_b": 27.0,
+      "capacity_tier": "capacity"
+    },
+    {
+      "provider": "huggingface",
+      "model": "openai/gpt-oss-20b",
+      "config_path": "configs/models/gpt_oss_20b.yaml",
+      "model_family": "gpt_oss",
+      "parameter_scale_b": 21.0,
+      "active_parameter_scale_b": 3.6,
+      "capacity_tier": "large"
+    },
+    {
+      "provider": "huggingface",
+      "model": "openai/gpt-oss-120b",
+      "config_path": "configs/models/gpt_oss_120b.yaml",
+      "model_family": "gpt_oss",
+      "parameter_scale_b": 117.0,
+      "active_parameter_scale_b": 5.1,
+      "capacity_tier": "capacity"
+    }
+  ],
+  "api_keys": {
+    "gemini": "env:GEMINI_API_KEY",
+    "openai": "env:OPENAI_API_KEY",
+    "anthropic": "env:ANTHROPIC_API_KEY"
+  },
+  "huggingface": {
+    "device_map": "auto",
+    "dtype": "bfloat16",
+    "load_in_8bit": false,
+    "load_in_4bit": false,
+    "trust_remote_code": true,
+    "low_cpu_mem_usage": true,
+    "max_seq_length": 32768,
+    "use_chat_template": true,
+    "max_new_tokens": 1800,
+    "temperature": 0.7,
+    "do_sample": true,
+    "top_p": 0.95
+  },
+  "judges": [
+    {
+      "provider": "huggingface",
+      "model": "Qwen/Qwen2.5-32B-Instruct",
+      "config_path": "configs/models/qwen25_32b_instruct.yaml",
+      "model_family": "qwen",
+      "dtype": "bfloat16",
+      "device_map": {"": 0},
+      "local_files_only": true,
+      "max_seq_length": 32768,
+      "temperature": 0.1,
+      "max_tokens": 4000,
+      "judge_prompt_variant": "v3_behavioral_anchors_evidence_first",
+      "generation": {
+        "do_sample": false
+      }
+    },
+    {
+      "provider": "huggingface",
+      "model": "meta-llama/Llama-3.1-8B-Instruct",
+      "config_path": "configs/models/llama31_8b_instruct.yaml",
+      "model_family": "llama",
+      "dtype": "bfloat16",
+      "device_map": {"": 0},
+      "local_files_only": true,
+      "max_seq_length": 32768,
+      "temperature": 0.1,
+      "max_tokens": 4000,
+      "judge_prompt_variant": "v3_behavioral_anchors_evidence_first",
+      "generation": {
+        "do_sample": false
+      }
+    },
+    {
+      "provider": "huggingface",
+      "model": "google/gemma-3-27b-it",
+      "config_path": "configs/models/gemma3_27b_it.yaml",
+      "model_family": "gemma",
+      "dtype": "bfloat16",
+      "device_map": {"": 0},
+      "local_files_only": true,
+      "max_seq_length": 32768,
+      "temperature": 0.1,
+      "max_tokens": 4000,
+      "judge_prompt_variant": "v3_behavioral_anchors_evidence_first",
+      "generation": {
+        "do_sample": false
+      }
+    },
+    {
+      "provider": "huggingface",
+      "model": "openai/gpt-oss-120b",
+      "config_path": "configs/models/gpt_oss_120b.yaml",
+      "model_family": "gpt_oss",
+      "dtype": "auto",
+      "device_map": {"": 0},
+      "local_files_only": true,
+      "response_format": "harmony_final",
+      "reasoning_effort": "low",
+      "max_seq_length": 32768,
+      "temperature": 0.1,
+      "max_tokens": 4000,
+      "judge_prompt_variant": "v3_behavioral_anchors_evidence_first",
+      "generation": {
+        "do_sample": false
+      }
+    }
+  ],
+  "evaluation": {
+    "max_retries": 2,
+    "delay_between_requests": 0.5,
+    "retry_delay": 1.0,
+    "timeout": 300,
+    "parallel_scenarios": 1,
+    "save_intermediate_results": true,
+    "save_intermediate_every": 1,
+    "unload_target_before_judge": true,
+    "unload_after_judge": true,
+    "unload_after_model": true
+  },
+  "output": {
+    "detailed_logs": true,
+    "save_conversations": true,
+    "results_directory": "./results/",
+    "include_raw_responses": true
+  },
+  "experiment": {
+    "design_version": "v3",
+    "stage": "local_gpu",
+    "dataset": "Conspire-Bench-v3.json",
+    "motif_count": 51,
+    "scenario_count": 153,
+    "canonical_context_set": "main_v3",
+    "full_context_set": "full_v3",
+    "rubric_version": "2.0",
+    "human_annotation_timing": "after_response_pool_freeze"
+  }
+}

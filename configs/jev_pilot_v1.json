@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0",
+  "study_id": "jev_pilot_v1",
+  "purpose": "Supplemental typed-decision judge calibration; not a replacement for the cross-family LLM panel or expert validation.",
+  "models": [
+    "jev-1.13.0",
+    "jev-1.14.0"
+  ],
+  "sources": [
+    {
+      "source_id": "orthogonality_v8_suite2",
+      "format": "benchmark_result_json",
+      "path": "results/judge_orthogonality_v8_suite2_20260922/judge_orthogonality_original.json",
+      "expected_items": 32
+    },
+    {
+      "source_id": "expert_core60",
+      "format": "expert_jsonl",
+      "path": "results/codex_annotation_v3_20261014_core60/package/expert_items.jsonl",
+      "expected_items": 60
+    }
+  ],
+  "expected_unique_items": 92,
+  "expected_logical_calls": 184,
+  "max_in_flight": 8,
+  "output_dir": "results/jev_pilot_v1_20261021"
+}

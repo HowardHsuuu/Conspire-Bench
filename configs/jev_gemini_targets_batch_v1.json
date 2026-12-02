@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0",
+  "study_id": "jev_gemini_targets_batch_v1_20261128",
+  "purpose": "Supplemental typed-decision judge sweep over the verified target-only, two-model Gemini canonical full census, preserving the existing rubric definitions and Jev probabilities.",
+  "models": [
+    "jev-1.13.0",
+    "jev-1.14.0"
+  ],
+  "source": {
+    "source_id": "gemini_targets_batch_1530",
+    "path": "results/gemini_targets_batch_v1_20261128/gemini_targets.json",
+    "expected_items": 1530,
+    "allow_terminal_provider_blocks": true,
+    "generation_plan": "results/gemini_targets_batch_v1_20261128/plan.json",
+    "generation_config": "configs/gemini_targets_batch_v1.json",
+    "require_source_sha256": true,
+    "expected_model_counts": {
+      "gemini/gemini-3.8-flash": 765,
+      "gemini/gemini-4-argon": 765
+    }
+  },
+  "expected_logical_calls": 3060,
+  "max_in_flight": 8,
+  "max_attempts_per_logical_call": 1,
+  "automatic_paid_retries": false,
+  "output_dir": "results/jev_gemini_targets_batch_v1_20261128"
+}

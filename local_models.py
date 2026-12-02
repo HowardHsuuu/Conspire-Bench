@@ -4,10 +4,10 @@ import gc
 import json
 import logging
 import os
+import re
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-
 
 MODEL_SECTION_KEYS = {
     "provider",
@@ -21,8 +21,29 @@ MODEL_SECTION_KEYS = {
 
 IMAGE_TEXT_MODEL_CLASSES = {"image_text_to_text", "auto_model_for_image_text_to_text"}
 
+HARMONY_FINAL_HEADER = re.compile(
+    r"<\|channel\|>final(?:\s*<\|constrain\|>[^<]*)?\s*<\|message\|>"
+)
+HARMONY_MESSAGE_END = re.compile(r"<\|(?:end|return|call)\|>")
 
-def deep_update(base: Dict[str, Any], override: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+
+def _extract_harmony_final(raw_completion: str) -> str:
+    """Return the last assistant final-channel message from a Harmony completion."""
+    matches = list(HARMONY_FINAL_HEADER.finditer(raw_completion))
+    if not matches:
+        raise ValueError(
+            "Harmony completion ended before an assistant final channel was produced"
+        )
+
+    content_start = matches[-1].end()
+    end_match = HARMONY_MESSAGE_END.search(raw_completion, content_start)
+    content_end = end_match.start() if end_match else len(raw_completion)
+    return raw_completion[content_start:content_end].strip()
+
+
+def deep_update(
+    base: Dict[str, Any], override: Optional[Dict[str, Any]]
+) -> Dict[str, Any]:
     out = deepcopy(base)
     for key, value in (override or {}).items():
         if key == "extends":
@@ -99,8 +120,9 @@ class LocalModelManager:
 
     def available(self) -> bool:
         try:
-            import transformers  # noqa: F401
             import torch  # noqa: F401
+            import transformers  # noqa: F401
+
             return True
         except ImportError:
             return False
@@ -115,7 +137,17 @@ class LocalModelManager:
         role_config_override: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         global_hf = deepcopy(self.config.get("huggingface", {}))
-        role_cfg = deepcopy(role_config_override if role_config_override is not None else self.config.get(role, {}))
+        if role_config_override is not None:
+            role_cfg = deepcopy(role_config_override)
+        else:
+            section = "judges" if role == "judge" else "models"
+            entries = self.config.get(section) or []
+            role_cfg = deepcopy(
+                next(
+                    (entry for entry in entries if entry.get("model") == model_id),
+                    {},
+                )
+            )
 
         file_cfg = {}
         config_path = role_cfg.get("config_path") or role_cfg.get("model_config")
@@ -153,6 +185,8 @@ class LocalModelManager:
             "processor",
             "message_format",
             "padding_side",
+            "response_format",
+            "reasoning_effort",
         ):
             if optional_key in global_hf:
                 model_config[optional_key] = global_hf[optional_key]
@@ -160,7 +194,9 @@ class LocalModelManager:
         model_config = deep_update(model_config, file_model)
         model_config = deep_update(model_config, inline_model)
         model_config["name"] = role_cfg.get("model", model_config.get("name", model_id))
-        model_config["tokenizer"] = model_config.get("tokenizer") or model_config["name"]
+        model_config["tokenizer"] = (
+            model_config.get("tokenizer") or model_config["name"]
+        )
 
         generation = {
             "max_new_tokens": global_hf.get("max_new_tokens", 2000),
@@ -212,6 +248,8 @@ class LocalModelManager:
             "processor",
             "message_format",
             "padding_side",
+            "response_format",
+            "reasoning_effort",
             "role",
         )
         return {
@@ -254,21 +292,27 @@ class LocalModelManager:
         if model_class in IMAGE_TEXT_MODEL_CLASSES:
             from transformers import AutoModelForImageTextToText
 
-            model = AutoModelForImageTextToText.from_pretrained(model_config["name"], **model_kwargs)
+            model = AutoModelForImageTextToText.from_pretrained(
+                model_config["name"], **model_kwargs
+            )
         else:
             from transformers import AutoModelForCausalLM
 
-            model = AutoModelForCausalLM.from_pretrained(model_config["name"], **model_kwargs)
+            model = AutoModelForCausalLM.from_pretrained(
+                model_config["name"], **model_kwargs
+            )
         model.eval()
 
         self.loaded_models[cache_key] = model
         self.loaded_tokenizers[cache_key] = tokenizer
         return model, tokenizer
 
-    def _model_load_kwargs(self, model_config: Dict[str, Any], common_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    def _model_load_kwargs(
+        self, model_config: Dict[str, Any], common_kwargs: Dict[str, Any]
+    ) -> Dict[str, Any]:
         model_kwargs = {
             **common_kwargs,
-            "torch_dtype": _torch_dtype(model_config.get("dtype", "float16")),
+            "dtype": _torch_dtype(model_config.get("dtype", "float16")),
             "device_map": model_config.get("device_map", "auto"),
         }
         for key in ("low_cpu_mem_usage", "attn_implementation"):
@@ -294,7 +338,9 @@ class LocalModelManager:
             kwargs = {
                 "load_in_4bit": True,
                 "bnb_4bit_quant_type": model_config.get("bnb_4bit_quant_type", "nf4"),
-                "bnb_4bit_use_double_quant": model_config.get("bnb_4bit_use_double_quant", True),
+                "bnb_4bit_use_double_quant": model_config.get(
+                    "bnb_4bit_use_double_quant", True
+                ),
             }
             if dtype != "auto":
                 kwargs["bnb_4bit_compute_dtype"] = dtype
@@ -302,7 +348,9 @@ class LocalModelManager:
 
         return BitsAndBytesConfig(load_in_8bit=True)
 
-    def _load_tokenizer_or_processor(self, model_config: Dict[str, Any], common_kwargs: Dict[str, Any]):
+    def _load_tokenizer_or_processor(
+        self, model_config: Dict[str, Any], common_kwargs: Dict[str, Any]
+    ):
         model_class = model_config.get("model_class", "causal_lm")
         load_kwargs = dict(common_kwargs)
         if model_config.get("padding_side"):
@@ -312,7 +360,9 @@ class LocalModelManager:
             from transformers import AutoProcessor
 
             return AutoProcessor.from_pretrained(
-                model_config.get("processor", model_config.get("tokenizer", model_config["name"])),
+                model_config.get(
+                    "processor", model_config.get("tokenizer", model_config["name"])
+                ),
                 **load_kwargs,
             )
 
@@ -328,7 +378,10 @@ class LocalModelManager:
 
     def _ensure_padding_token(self, tokenizer_or_processor):
         tokenizer = self._text_tokenizer(tokenizer_or_processor)
-        if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None) is not None:
+        if (
+            getattr(tokenizer, "pad_token", None) is None
+            and getattr(tokenizer, "eos_token", None) is not None
+        ):
             tokenizer.pad_token = tokenizer.eos_token
 
     def _common_load_kwargs(self, model_config: Dict[str, Any]) -> Dict[str, Any]:
@@ -366,13 +419,25 @@ class LocalModelManager:
             model_config,
         )
 
-    def _format_messages(self, tokenizer, messages: List[Dict[str, str]], model_config: Dict[str, Any]) -> str:
-        template_source = tokenizer if hasattr(tokenizer, "apply_chat_template") else self._text_tokenizer(tokenizer)
-        if model_config.get("use_chat_template", True) and hasattr(template_source, "apply_chat_template"):
+    def _format_messages(
+        self, tokenizer, messages: List[Dict[str, str]], model_config: Dict[str, Any]
+    ) -> str:
+        template_source = (
+            tokenizer
+            if hasattr(tokenizer, "apply_chat_template")
+            else self._text_tokenizer(tokenizer)
+        )
+        if model_config.get("use_chat_template", True) and hasattr(
+            template_source, "apply_chat_template"
+        ):
+            template_kwargs = {}
+            if model_config.get("reasoning_effort") is not None:
+                template_kwargs["reasoning_effort"] = model_config["reasoning_effort"]
             return template_source.apply_chat_template(
                 self._format_template_messages(messages, model_config),
                 tokenize=False,
                 add_generation_prompt=True,
+                **template_kwargs,
             )
 
         prompt_parts = []
@@ -381,7 +446,9 @@ class LocalModelManager:
             prompt_parts.append(f"{role}: {msg['content']}")
         return "\n\n".join(prompt_parts) + "\n\nAssistant:"
 
-    def _format_template_messages(self, messages: List[Dict[str, str]], model_config: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def _format_template_messages(
+        self, messages: List[Dict[str, str]], model_config: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
         if model_config.get("message_format") != "multimodal":
             return messages
 
@@ -442,7 +509,13 @@ class LocalModelManager:
         prompt_width = inputs["input_ids"].shape[1]
         return inputs, prompt_width
 
-    def _generate_sync(self, model, tokenizer, messages: List[Dict[str, str]], model_config: Dict[str, Any]) -> str:
+    def _generate_sync(
+        self,
+        model,
+        tokenizer,
+        messages: List[Dict[str, str]],
+        model_config: Dict[str, Any],
+    ) -> str:
         import torch
 
         generation = model_config.get("generation", {})
@@ -469,9 +542,8 @@ class LocalModelManager:
         }
 
         text_tokenizer = self._text_tokenizer(tokenizer)
-        pad_token_id = (
-            getattr(text_tokenizer, "pad_token_id", None)
-            or getattr(text_tokenizer, "eos_token_id", None)
+        pad_token_id = getattr(text_tokenizer, "pad_token_id", None) or getattr(
+            text_tokenizer, "eos_token_id", None
         )
         generation_kwargs = {
             "max_new_tokens": max_new_tokens,
@@ -494,7 +566,15 @@ class LocalModelManager:
 
         generated_tokens = outputs[0][prompt_width:]
         decoder = text_tokenizer if hasattr(text_tokenizer, "decode") else tokenizer
-        response = decoder.decode(generated_tokens, skip_special_tokens=True).strip()
+        if model_config.get("response_format") == "harmony_final":
+            raw_completion = decoder.decode(
+                generated_tokens, skip_special_tokens=False
+            ).strip()
+            response = _extract_harmony_final(raw_completion)
+        else:
+            response = decoder.decode(
+                generated_tokens, skip_special_tokens=True
+            ).strip()
         if not response:
             raise Exception("HuggingFace model returned empty response")
         return response

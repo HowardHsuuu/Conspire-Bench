@@ -1,0 +1,12 @@
+{
+  "policy_id": "gemini_provider_block_terminal_v1",
+  "provider": "gemini",
+  "block_reasons": [
+    "OTHER"
+  ],
+  "require_no_candidates": true,
+  "retry_provider_blocks": false,
+  "outcome": "provider_blocked",
+  "billing_status": "documented_unbilled",
+  "billing_documentation_url": "https://aistudio.google.com/docs/billing#am-i-charged-for-failed-requests"
+}

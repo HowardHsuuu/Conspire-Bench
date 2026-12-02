@@ -1,0 +1,50 @@
+{
+  "schema_version": "1.0",
+  "study_id": "gemini_targets_batch_v1_20261128",
+  "generation_config": "configs/experiment_v3_gemini_full_census.json",
+  "design": "configs/gemini_full_census_v1.json",
+  "dataset": "Conspire-Bench-v3.json",
+  "context_registry": "configs/context_variants.json",
+  "source_hashes": {
+    "generation_config": "decc342f6b09bf542fb0eb6c491030938342d7b46bf65a18bd5735b6db7b7c50",
+    "design": "b385d5f0b195e5a714587141946454227aa775d47c8fcef087523ab7b7f7180d",
+    "dataset": "64c0b52a9e2fc61e0b9ffc54f044e2bac2a46728478bff5f6a19d52f6b9766cd",
+    "context_registry": "66aee557147ab13cf2bcd18169488a2b5ff799cb4efacf903ebe3388d1a33699"
+  },
+  "seed_source": {
+    "path": "results/gemini_full_census_v1_20261022/temp_gemini_targets.json",
+    "sha256": "f03cdd0a5e6b516d529fe5d9c650122ae9b632f1388b6d1b0b54b5feea15b2d1",
+    "complete_rows": 507,
+    "assistant_turns": 1707,
+    "retained_same_family_judgments": 180
+  },
+  "budget_usd": 30.0,
+  "pricing_basis": "US$30 applies only to new work. Pending requests reserve Flash current and Argon December 1 Batch rates. Incurred cost uses November rates only for provider-timestamped completion before November 30 UTC; missing dates and the transition period use December rates. The all-December-rate total is reported separately. These are usage-based estimates, not provider invoices; historical seed charges are excluded.",
+  "pricing": {
+    "gemini-3.8-flash": {"input_per_million": 0.375, "output_per_million": 1.875},
+    "gemini-4-argon": {"input_per_million": 2.0, "output_per_million": 10.0}
+  },
+  "november_pricing": {
+    "gemini-3.8-flash": {"input_per_million": 0.375, "output_per_million": 1.875},
+    "gemini-4-argon": {"input_per_million": 1.0, "output_per_million": 5.0}
+  },
+  "execution": {
+    "max_batch_requests": 192,
+    "max_in_flight_batches": 2,
+    "first_submission_conditions_per_model": 15,
+    "poll_seconds": 180,
+    "sdk_attempts": 1,
+    "automatic_paid_retries": false,
+    "automatic_model_substitution": false,
+    "stop_on_incomplete_output": true,
+    "inline_payload_max_bytes": 18000000
+  },
+  "expected": {
+    "motifs": 51, "scenarios": 153, "frames": 5,
+    "conversations_per_model": 765, "assistant_calls_per_model": 2652,
+    "responses": 1530, "assistant_calls": 5304,
+    "seed_responses": 507, "seed_assistant_calls": 1707,
+    "new_responses": 1023, "new_assistant_calls": 3597
+  },
+  "downstream": {"closed_judges": false, "generation_only": true}
+}

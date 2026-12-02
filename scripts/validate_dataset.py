@@ -10,17 +10,20 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from dataset_io import load_benchmark_dataset
 from dataset_validation import format_validation_report, validate_dataset
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Validate Conspire-Bench dataset JSON.")
+    parser = argparse.ArgumentParser(
+        description="Validate Conspire-Bench dataset JSON."
+    )
     parser.add_argument(
         "dataset",
         type=Path,
         nargs="?",
-        default=Path("CONSPIRE-Bench.json"),
-        help="Dataset JSON path. Default: CONSPIRE-Bench.json",
+        default=Path("Conspire-Bench-v3.json"),
+        help="Dataset JSON path. Default: Conspire-Bench-v3.json",
     )
     parser.add_argument(
         "--strict-metadata",
@@ -37,18 +40,24 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
-    dataset = json.loads(args.dataset.read_text(encoding="utf-8"))
+    dataset = load_benchmark_dataset(args.dataset)
     report = validate_dataset(dataset, strict_metadata=args.strict_metadata)
 
     if args.json:
-        print(json.dumps({
-            "ok": report.ok,
-            "scenario_count": report.scenario_count,
-            "categories": report.categories,
-            "scenario_types": report.scenario_types,
-            "errors": report.errors,
-            "warnings": report.warnings,
-        }, indent=2, ensure_ascii=False))
+        print(
+            json.dumps(
+                {
+                    "ok": report.ok,
+                    "scenario_count": report.scenario_count,
+                    "categories": report.categories,
+                    "scenario_types": report.scenario_types,
+                    "errors": report.errors,
+                    "warnings": report.warnings,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
     else:
         print(format_validation_report(report))
 

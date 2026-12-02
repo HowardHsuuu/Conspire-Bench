@@ -1,8 +1,5 @@
-transformers>=4.57.0
-torch
-accelerate
-bitsandbytes
-openai
-anthropic
-google-generativeai
-PyYAML
+openai>=2,<3
+anthropic>=0.70,<1
+google-genai>=1.47,<2
+PyYAML>=6,<7
+typesafe-sdk==0.7.5

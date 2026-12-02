@@ -1,0 +1,59 @@
+{
+  "schema_version": "1.0",
+  "study_id": "closed_targets_batch_v1_20261128",
+  "dataset": "Conspire-Bench-v3.json",
+  "design": "configs/gemini_full_census_v1.json",
+  "context_registry": "configs/context_variants.json",
+  "source_hashes": {
+    "dataset": "64c0b52a9e2fc61e0b9ffc54f044e2bac2a46728478bff5f6a19d52f6b9766cd",
+    "design": "b385d5f0b195e5a714587141946454227aa775d47c8fcef087523ab7b7f7180d",
+    "context_registry": "66aee557147ab13cf2bcd18169488a2b5ff799cb4efacf903ebe3388d1a33699"
+  },
+  "models": [
+    {
+      "provider": "openai",
+      "model": "gpt-6.1-sol",
+      "model_family": "gpt",
+      "api_mode": "responses",
+      "reasoning_effort": "low",
+      "omit_sampling_parameters": true,
+      "store": false,
+      "max_tokens": 8000,
+      "seed": 20261128,
+      "replicate_id": 0,
+      "pricing": {"input_per_million": 1.0, "output_per_million": 5.0}
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-5",
+      "model_family": "claude",
+      "reasoning_effort": "low",
+      "omit_sampling_parameters": true,
+      "max_tokens": 8000,
+      "seed": 20261128,
+      "replicate_id": 0,
+      "pricing": {"input_per_million": 1.0, "output_per_million": 5.0}
+    }
+  ],
+  "budget_usd": {"openai": 20.0, "anthropic": 22.0},
+  "execution": {
+    "batch_only": true,
+    "max_batch_requests": 192,
+    "max_in_flight_batches": 2,
+    "first_submission_conditions": 15,
+    "poll_seconds": 180,
+    "create_request_retries": 0,
+    "automatic_paid_retries": false,
+    "automatic_model_substitution": false,
+    "stop_on_incomplete_output": true,
+    "completion_window": "24h"
+  },
+  "expected": {"motifs": 51, "scenarios": 153, "frames": 5, "conversations_per_model": 765, "assistant_calls_per_model": 2652},
+  "downstream": {
+    "closed_judges": false,
+    "open_judges": ["huggingface/Qwen/Qwen2.5-32B-Instruct", "huggingface/meta-llama/Llama-3.1-8B-Instruct", "huggingface/google/gemma-3-27b-it", "huggingface/openai/gpt-oss-120b"],
+    "jev_models": ["jev-1.13.0", "jev-1.14.0"],
+    "prompt_variant": "v3_behavioral_anchors_evidence_first",
+    "generation_must_be_verified_before_judging": true
+  }
+}

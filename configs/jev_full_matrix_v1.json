@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.0",
+  "study_id": "jev_full_matrix_v1",
+  "purpose": "Full canonical supplemental typed-decision judge sweep over the frozen 13,005-response main benchmark.",
+  "models": [
+    "jev-1.13.0",
+    "jev-1.14.0"
+  ],
+  "source": {
+    "source_id": "main_canonical_13005",
+    "path": "results/judge_v3_full_20260920/judge_v3_full_calibrated.json",
+    "expected_items": 13005
+  },
+  "expected_logical_calls": 26010,
+  "max_in_flight": 8,
+  "max_attempts_per_logical_call": 3,
+  "output_dir": "results/jev_full_matrix_v1_20261021"
+}

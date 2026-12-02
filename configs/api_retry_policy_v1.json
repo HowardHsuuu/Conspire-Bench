@@ -1,0 +1,11 @@
+{
+  "schema_version": "1.0",
+  "policy_id": "bounded_transient_api_v1_20261128",
+  "max_total_attempts": 3,
+  "retry_delays_seconds": [30, 120],
+  "budget_caps_usd": {"openai": 20.0, "anthropic": 22.0, "gemini": 30.0},
+  "retry_only_explicit_failed_requests": true,
+  "never_replay_successful": true,
+  "reconcile_uncertain_submissions": true,
+  "retry_refusals_or_truncation": false
+}
